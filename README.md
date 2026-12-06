@@ -1,0 +1,50 @@
+# DockerManager-Agent
+
+Go 编写的节点执行器，主动连接 DockerManager 注册、发送心跳、拉取期望状态并操作本机 Docker。无需开放节点入站管理 API；玩家端口仍须在主机防火墙开放。
+
+![Agent 执行关系](docs/images/architecture.svg)
+
+Agent 仅通过 Unix socket 控制本机 Docker Engine。容器启用资源限制、no-new-privileges 和能力裁剪；每个工作负载使用独立 named volume。删除容器保留数据卷，离线时已有游戏容器继续运行。
+
+## 编译
+
+需要 Go 1.24+、Python 3.9+。
+
+```bash
+go test -timeout 60s ./...
+go vet ./...
+python3 tests/deployment_test.py
+bash scripts/package.sh v0.1.0 amd64
+bash scripts/package.sh v0.1.0 arm64
+```
+
+每个架构产物为 `dist/dockermanager-agent_<版本>_linux_<架构>.tar.gz`，包含二进制、部署脚本、systemd unit、配置示例、README、版本号与文件校验清单。所有文件位于包根目录，无需分别下载。Actions 编译两个架构并上传 artifact，`v*` 标签发布 Release。
+
+## 部署
+
+目标为 Linux、systemd、Python 3.9+ 和已安装的 Docker Engine（支持 API v1.45）。先在 DockerManager 新建节点，配置公开连接地址、端口范围及扣除系统开销后的容量，保存一次展示的节点凭证。
+
+从可信来源取得包内的 `deploy.py`，传入独立的下载前缀和主控根地址：
+
+```bash
+sudo python3 deploy.py \
+  --download-base-url downloads.example.com/agent \
+  --version v0.1.0 \
+  --manager-url https://manager.example.com
+```
+
+脚本隐藏输入节点凭证，也可使用 `--node-token-file /root/node-token` 从受保护文件读取；不支持把密钥直接放在命令行参数里。首次生成 `/etc/dockermanager-agent/config.env`，权限 0600。
+
+下载 URL 为 `https://downloads.example.com/agent/dockermanager-agent_v0.1.0_linux_amd64.tar.gz`。下载前缀可以包含任意目录；`--manager-url` 只接受根 origin，Agent 固定调用 `/api/v1/agent/*`。未带协议默认 HTTPS，仅 loopback 允许 HTTP。用 `--print-url` 检查下载路径，用 `--archive <包>` 本地安装，或用 `--sha256 <可信摘要>` 校验下载包。
+
+默认 `DM_DOCKER_SOCKET=/var/run/docker.sock`。服务以 root 运行，因为控制 Docker 等同主机管理权限。节点凭证只能操作分配给自己的工作负载。一个 Docker Engine 只能绑定一个节点身份；进程锁和服务管理防止同机双 Agent。
+
+部署后执行 `systemctl status dockermanager-agent` 并在主控面板确认节点已注册、心跳新鲜且 Docker 就绪；systemd active 不等于远端注册成功。日志可用 `journalctl -u dockermanager-agent` 查看。
+
+## 升级与数据
+
+同一部署命令改版本号即可升级。安装器保留现有配置和 Docker 卷，停止旧进程后切换版本；启动失败尝试回退。修改主控地址或节点凭证需要管理员编辑原配置，升级参数不会覆盖已有配置。旧发布目录保留，不自动删除。
+
+不要把 Docker socket 暴露给容器，也不要把 Agent 节点凭证分发给终端客户。节点失联不表示已隔离；带数据迁移前必须先阻断旧节点写入、备份并验证恢复。
+
+真实 Docker 的镜像拉取、端口发布、启动/停止、卷保留和重启恢复必须在部署目标验证；仓库协议测试不会替代真实宿主机测试。

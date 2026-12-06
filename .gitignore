@@ -1,0 +1,8 @@
+/bin/
+*.exe
+*.test
+.env
+.env.local
+/test-results/
+/dist/
+__pycache__/

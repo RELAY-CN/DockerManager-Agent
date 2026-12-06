@@ -1,0 +1,25 @@
+[Unit]
+Description=RELAY-CN dockermanager-agent
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+RuntimeDirectory=dockermanager-agent
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/dockermanager-agent/config.env
+WorkingDirectory=/opt/dockermanager-agent/current
+ExecStart=/opt/dockermanager-agent/current/dockermanager-agent
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/dockermanager-agent
+
+[Install]
+WantedBy=multi-user.target
