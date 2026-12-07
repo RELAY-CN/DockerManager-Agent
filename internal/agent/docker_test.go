@@ -23,6 +23,8 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/v1.45")
 		switch {
+		case path == "/info":
+			fmt.Fprintln(rw, `{"MemoryLimit":true,"SwapLimit":true,"CPUCfsQuota":true,"PidsLimit":true}`)
 		case path == "/containers/json":
 			fmt.Fprintln(rw, `[]`)
 		case r.Method == "GET" && strings.HasSuffix(path, "/json"):
@@ -30,7 +32,7 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 				http.Error(rw, "missing", 404)
 				return
 			}
-			json.NewEncoder(rw).Encode(map[string]any{"Id": "container-id", "Config": map[string]any{"Labels": labels}, "State": map[string]any{"Running": running}, "NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "25000"}}}}})
+			json.NewEncoder(rw).Encode(map[string]any{"Id": "container-id", "HostConfig": map[string]int64{"Memory": 128 * 1024 * 1024, "MemorySwap": 128 * 1024 * 1024, "NanoCpus": 500_000_000}, "Config": map[string]any{"Labels": labels}, "State": map[string]any{"Running": running}, "NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "25000"}}}}})
 		case path == "/images/create":
 			fmt.Fprintln(rw, `{"status":"done"}`)
 		case r.Method == "GET" && strings.HasPrefix(path, "/volumes/"):
@@ -91,7 +93,7 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	d := &Docker{client: server.Client(), base: server.URL}
+	d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir()}
 	for i := 0; i < 2; i++ {
 		state, err := d.Apply(context.Background(), w)
 		if err != nil || state != "running" {
@@ -123,7 +125,7 @@ func TestDockerDoesNotTouchForeignContainer(t *testing.T) {
 		fmt.Fprintln(w, `{"Id":"foreign","Config":{"Labels":{}},"State":{"Running":true}}`)
 	}))
 	defer server.Close()
-	d := &Docker{client: server.Client(), base: server.URL}
+	d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir()}
 	w := workloadFixture()
 	w.DesiredState = "deleted"
 	if _, err := d.Apply(context.Background(), w); err == nil {
@@ -139,7 +141,7 @@ func TestDockerFailureIsNotAbsence(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "unavailable", status) }))
 			defer server.Close()
-			d := &Docker{client: server.Client(), base: server.URL}
+			d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir()}
 			w := workloadFixture()
 			w.DesiredState = "deleted"
 			if _, err := d.Apply(context.Background(), w); err == nil {

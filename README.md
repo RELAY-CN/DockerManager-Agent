@@ -22,7 +22,7 @@ bash scripts/package.sh v0.1.0 arm64
 
 ## 部署
 
-目标为 Linux、systemd、Python 3.9+ 和已安装的 Docker Engine（支持 API v1.45）。先在 DockerManager 新建节点，配置公开连接地址、端口范围及扣除系统开销后的容量，保存一次展示的节点凭证。
+目标为 Linux、systemd、Python 3.9+ 和 Docker Engine。Agent 启动时协商 API v1.41–v1.45；宿主必须支持 memory、swap、CPU quota 和 PID 限制。能力缺失的节点不接受新调度，但仍可停止或删除已有容器。先在 DockerManager 新建节点，配置公开连接地址、端口范围及扣除系统开销后的容量，保存一次展示的节点凭证。
 
 从可信来源取得包内的 `deploy.py`，传入独立的下载前缀和主控根地址：
 
@@ -42,6 +42,10 @@ sudo python3 deploy.py \
 部署后执行 `systemctl status dockermanager-agent` 并在主控面板确认节点已注册、心跳新鲜且 Docker 就绪；systemd active 不等于远端注册成功。日志可用 `journalctl -u dockermanager-agent` 查看。
 
 ## 升级与数据
+
+先升级主控，再升级 Agent，确认节点 `ready=true`、`resourceReports=true` 后启用 SFE 新购。Agent 对同一实例串行执行；最多同时运行 4 个启动/拉取任务和 4 个停止/删除任务。每 5 秒读取意图，成功后每分钟健康复核，失败后 15 秒重试。
+
+`/var/lib/dockermanager-agent/pending` 保存已发出但结果未确认的 Docker 变更，systemd 的 `StateDirectory` 保留该目录。断连或 Agent 重启后先核对实际结果，无法确认时保留容量与订单，禁止凭 404 提前退款。资源更新响应丢失时，即使 `HostConfig` 已显示新额度，也不能证明运行时更新完成，必须人工核对。若日志持续出现 `unconfirmed Docker`，管理员应先禁用该节点调度、停止 Agent 并重启 Docker，确保旧 Docker 请求不再执行；核对标记对应的容器归属、实际状态及 cgroup 额度后才可移除对应标记，再启动 Agent。不要清空整个目录；Docker 重启会影响该主机上的容器，应安排维护窗口。
 
 同一部署命令改版本号即可升级。安装器保留现有配置和 Docker 卷，停止旧进程后切换版本；启动失败尝试回退。修改主控地址或节点凭证需要管理员编辑原配置，升级参数不会覆盖已有配置。旧发布目录保留，不自动删除。
 

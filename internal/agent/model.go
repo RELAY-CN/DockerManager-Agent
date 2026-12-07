@@ -30,18 +30,33 @@ type Spec struct {
 
 // Workload 包含当前期望修订，节点只回报自己观察到的结果。
 type Workload struct {
-	ID           string `json:"id"`
-	Spec         Spec   `json:"spec"`
-	NodeID       string `json:"nodeId"`
-	DesiredState string `json:"desiredState"`
-	Revision     uint64 `json:"revision"`
+	ID           string     `json:"id"`
+	Spec         Spec       `json:"spec"`
+	NodeID       string     `json:"nodeId"`
+	DesiredState string     `json:"desiredState"`
+	Revision     uint64     `json:"revision"`
+	Resources    *Resources `json:"resources,omitempty"`
+}
+
+// Resources 是控制面已预留的可变 CPU/内存目标，初始 Spec 用于身份核对。
+type Resources struct {
+	CPUMillis int64 `json:"cpuMillis"`
+	MemoryMiB int64 `json:"memoryMiB"`
+}
+
+func (w Workload) resources() Resources {
+	if w.Resources != nil {
+		return *w.Resources
+	}
+	return Resources{CPUMillis: w.Spec.CPUMillis, MemoryMiB: w.Spec.MemoryMiB}
 }
 
 // Report 关联执行修订；迟到回执由主控拒绝。
 type Report struct {
-	Revision uint64 `json:"revision"`
-	State    string `json:"state"`
-	Error    string `json:"error,omitempty"`
+	Revision  uint64     `json:"revision"`
+	State     string     `json:"state"`
+	Error     string     `json:"error,omitempty"`
+	Resources *Resources `json:"resources,omitempty"`
 }
 
 var idPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -57,6 +72,10 @@ func validate(w Workload) error {
 	// 历史规格即使不再允许创建，也必须能在核实归属后回收。
 	if w.DesiredState == "deleted" {
 		return nil
+	}
+	r := w.resources()
+	if r.CPUMillis < s.CPUMillis || r.CPUMillis > 1_024_000 || r.MemoryMiB < s.MemoryMiB || r.MemoryMiB > 16_777_216 {
+		return errors.New("invalid resource upgrade")
 	}
 	if !imagePattern.MatchString(s.Image) || s.CPUMillis < 100 || s.CPUMillis > 1_024_000 || s.MemoryMiB < 64 || s.MemoryMiB > 16_777_216 {
 		return errors.New("invalid image or resource limit")

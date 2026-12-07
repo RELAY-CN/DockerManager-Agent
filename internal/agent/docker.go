@@ -23,13 +23,15 @@ const ownerLabel = "io.relay-cn.dockermanager.workload"
 const specLabel = "io.relay-cn.dockermanager.spec"
 const dockerAPI = "/v1.45"
 
-// Docker 仅允许通过本机 Unix socket 操作 Engine，所有调用接受取消信号。
+// Docker 仅通过本机 Unix socket 操作 Engine，持久记录结果不明的容器变更。
 type Docker struct {
-	client *http.Client
-	base   string
+	client   *http.Client
+	base     string
+	api      string
+	stateDir string
 }
 
-// NewDocker 创建连接 Docker 26+ 的本机客户端，不提供未加密 TCP 入口。
+// NewDocker 创建本机客户端，不提供未加密 TCP 入口。
 func NewDocker(socket string) (*Docker, error) {
 	if !filepath.IsAbs(socket) {
 		return nil, errors.New("Docker socket must be an absolute local path")
@@ -37,7 +39,7 @@ func NewDocker(socket string) (*Docker, error) {
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
 	}, MaxIdleConnsPerHost: 4, ResponseHeaderTimeout: 60 * time.Second, IdleConnTimeout: 60 * time.Second}
-	return &Docker{client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Docker redirects are not allowed") }}, base: "http://docker"}, nil
+	return &Docker{client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Docker redirects are not allowed") }}, base: "http://docker", stateDir: "/var/lib/dockermanager-agent/pending"}, nil
 }
 
 // Close 释放连接池；应在执行循环全部退出后调用。
@@ -63,7 +65,14 @@ func (d *Docker) request(ctx context.Context, method, path string, body any) (*h
 		}
 		input = bytes.NewReader(encoded)
 	}
-	req, e := http.NewRequestWithContext(ctx, method, d.base+dockerAPI+path, input)
+	api := d.api
+	if api == "" {
+		api = dockerAPI
+	}
+	if path == "/version" {
+		api = ""
+	}
+	req, e := http.NewRequestWithContext(ctx, method, d.base+api+path, input)
 	if e != nil {
 		return nil, e
 	}
@@ -96,6 +105,38 @@ func (d *Docker) json(ctx context.Context, method, path string, body, out any) e
 	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(out)
 }
 
+// negotiate 在启动心跳之前确定双方支持的协议，不在运行中的请求间切换版本。
+func (d *Docker) negotiate(ctx context.Context) error {
+	var version struct{ APIVersion, MinAPIVersion string }
+	if err := d.json(ctx, "GET", "/version", nil, &version); err != nil {
+		return err
+	}
+	minor := func(value string) (int, error) {
+		major, rest, ok := strings.Cut(value, ".")
+		if !ok || major != "1" {
+			return 0, errors.New("unsupported Docker API version")
+		}
+		return strconv.Atoi(rest)
+	}
+	maximum, err := minor(version.APIVersion)
+	if err != nil {
+		return err
+	}
+	minimum := 0
+	if version.MinAPIVersion != "" {
+		minimum, err = minor(version.MinAPIVersion)
+		if err != nil {
+			return err
+		}
+	}
+	selected := min(maximum, 45)
+	if selected < 41 || selected < minimum {
+		return errors.New("Docker must support an API version between 1.41 and 1.45")
+	}
+	d.api = "/v1." + strconv.Itoa(selected)
+	return nil
+}
+
 // Ready 实际调用 Docker ping，失败不伪装成在线。
 func (d *Docker) Ready(ctx context.Context) bool {
 	r, e := d.request(ctx, "GET", "/_ping", nil)
@@ -121,10 +162,27 @@ func (d *Docker) EngineID(ctx context.Context) (string, error) {
 	return info.ID, nil
 }
 
+// resourceReady 只限制启动和资源变更，宿主能力退化时仍允许停止与删除。
+func (d *Docker) resourceReady(ctx context.Context) error {
+	var info struct{ MemoryLimit, SwapLimit, CPUCfsQuota, PidsLimit bool }
+	if err := d.json(ctx, "GET", "/info", nil, &info); err != nil {
+		return err
+	}
+	if !info.MemoryLimit || !info.SwapLimit || !info.CPUCfsQuota || !info.PidsLimit {
+		return errors.New("Docker requires memory, swap, CPU quota and PID limit support")
+	}
+	return nil
+}
+
 type inspection struct {
-	ID              string                             `json:"Id"`
-	Config          struct{ Labels map[string]string } `json:"Config"`
-	State           struct{ Running bool }             `json:"State"`
+	ID         string                             `json:"Id"`
+	Config     struct{ Labels map[string]string } `json:"Config"`
+	State      struct{ Running bool }             `json:"State"`
+	HostConfig struct {
+		Memory     int64
+		MemorySwap int64
+		NanoCPUs   int64
+	} `json:"HostConfig"`
 	NetworkSettings struct {
 		Ports map[string][]struct {
 			HostIP   string `json:"HostIp"`
@@ -216,11 +274,15 @@ func (d *Docker) pull(ctx context.Context, image string) error {
 	}
 }
 
-func (d *Docker) create(ctx context.Context, w Workload) error {
-	if err := d.volume(ctx, w); err != nil {
+func (d *Docker) create(ctx context.Context, w Workload, current func() error) error {
+	if err := d.pull(ctx, w.Spec.Image); err != nil {
 		return err
 	}
-	if err := d.pull(ctx, w.Spec.Image); err != nil {
+	// 拉取可能耗时数分钟，必须重新读取意图，防止取消后仍创建和启动。
+	if err := current(); err != nil {
+		return err
+	}
+	if err := d.volume(ctx, w); err != nil {
 		return err
 	}
 	env := []string{}
@@ -235,29 +297,44 @@ func (d *Docker) create(ctx context.Context, w Workload) error {
 		exposed[key] = struct{}{}
 		bindings[key] = []map[string]string{{"HostIp": "0.0.0.0", "HostPort": strconv.Itoa(p.HostPort)}}
 	}
+	resources := w.resources()
 	config := map[string]any{
 		"Image": w.Spec.Image, "Cmd": w.Spec.Command, "Env": env, "Labels": labelsFor(w), "ExposedPorts": exposed, "OpenStdin": true, "Tty": false,
 		"HostConfig": map[string]any{
-			"Memory": w.Spec.MemoryMiB * 1024 * 1024, "MemorySwap": w.Spec.MemoryMiB * 1024 * 1024, "NanoCpus": w.Spec.CPUMillis * 1_000_000, "PidsLimit": 512,
+			"Memory": resources.MemoryMiB * 1024 * 1024, "MemorySwap": resources.MemoryMiB * 1024 * 1024, "NanoCpus": resources.CPUMillis * 1_000_000, "PidsLimit": 512,
 			"CapDrop": []string{"ALL"}, "SecurityOpt": []string{"no-new-privileges:true"}, "RestartPolicy": map[string]string{"Name": "unless-stopped"},
 			"PortBindings": bindings, "Mounts": []map[string]any{{"Type": "volume", "Source": "dm-" + w.ID, "Target": w.Spec.DataPath}},
 			"LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "10m", "max-file": "3"}},
 		},
 	}
-	err := d.json(ctx, "POST", "/containers/create?name=dm-"+w.ID, config, nil)
+	var result struct{ Warnings []string }
+	if err := current(); err != nil {
+		return err
+	}
+	err := d.mutate(ctx, w, "create", "POST", "/containers/create?name=dm-"+w.ID, config, &result)
 	// 名称冲突可能来自上次成功但响应丢失；后续 inspect 必须再次验证归属。
 	if isStatus(err, 409) {
 		return nil
+	}
+	if err == nil && len(result.Warnings) != 0 {
+		return errors.New("Docker returned warnings while enforcing container limits")
 	}
 	return err
 }
 
 // Apply 幂等收敛一个修订。删除只移除核实归属的容器，永不删除数据卷。
 func (d *Docker) Apply(ctx context.Context, w Workload) (string, error) {
+	return d.apply(ctx, w, func() error { return ctx.Err() })
+}
+
+func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (string, error) {
 	if err := validate(w); err != nil {
 		return "", err
 	}
 	container, err := d.inspect(ctx, w)
+	if pendingErr := d.recoverMutation(w, container, err); pendingErr != nil {
+		return "", pendingErr
+	}
 	if w.DesiredState == "deleted" {
 		if isStatus(err, 404) {
 			return "deleted", nil
@@ -266,11 +343,11 @@ func (d *Docker) Apply(ctx context.Context, w Workload) (string, error) {
 			return "", err
 		}
 		if container.State.Running {
-			if err = d.json(ctx, "POST", "/containers/"+container.ID+"/stop?t=30", nil, nil); err != nil && !isStatus(err, 404) {
+			if err = d.mutate(ctx, w, "stop", "POST", "/containers/"+container.ID+"/stop?t=30", nil, nil); err != nil && !isStatus(err, 404) {
 				return "", err
 			}
 		}
-		err = d.json(ctx, "DELETE", "/containers/"+container.ID+"?v=false", nil, nil)
+		err = d.mutate(ctx, w, "delete", "DELETE", "/containers/"+container.ID+"?v=false", nil, nil)
 		if err != nil && !isStatus(err, 404) {
 			return "", err
 		}
@@ -285,7 +362,13 @@ func (d *Docker) Apply(ctx context.Context, w Workload) (string, error) {
 		return "", err
 	}
 	if isStatus(err, 404) {
-		if err = d.create(ctx, w); err != nil {
+		if w.DesiredState == "stopped" {
+			return "stopped", nil
+		}
+		if err = d.resourceReady(ctx); err != nil {
+			return "", err
+		}
+		if err = d.create(ctx, w, current); err != nil {
 			return "", err
 		}
 		container, err = d.inspect(ctx, w)
@@ -293,11 +376,47 @@ func (d *Docker) Apply(ctx context.Context, w Workload) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if w.DesiredState == "running" && !container.State.Running {
-		err = d.json(ctx, "POST", "/containers/"+container.ID+"/start", nil, nil)
-	}
+	// 停止不能被资源更新失败挡住，否则到期实例可能继续运行。
 	if w.DesiredState == "stopped" && container.State.Running {
-		err = d.json(ctx, "POST", "/containers/"+container.ID+"/stop?t=30", nil, nil)
+		if err = d.mutate(ctx, w, "stop", "POST", "/containers/"+container.ID+"/stop?t=30", nil, nil); err != nil {
+			return "", err
+		}
+	}
+	target := w.resources()
+	if !container.matchesResources(target) {
+		if err = current(); err != nil {
+			return "", err
+		}
+		if err = d.resourceReady(ctx); err != nil {
+			return "", err
+		}
+		var result struct{ Warnings []string }
+		err = d.mutate(ctx, w, "update", "POST", "/containers/"+container.ID+"/update", map[string]any{
+			"Memory": target.MemoryMiB * 1024 * 1024, "MemorySwap": target.MemoryMiB * 1024 * 1024,
+			"NanoCpus": target.CPUMillis * 1_000_000,
+		}, &result)
+		if err != nil {
+			return "", err
+		}
+		if len(result.Warnings) != 0 {
+			return "", errors.New("Docker could not enforce requested resources")
+		}
+		container, err = d.inspect(ctx, w)
+		if err != nil {
+			return "", err
+		}
+		if !container.matchesResources(target) {
+			return "", errors.New("Docker resource limits do not match reservation")
+		}
+	}
+	if w.DesiredState == "running" && !container.State.Running {
+		if err = current(); err != nil {
+			return "", err
+		}
+		if err = d.resourceReady(ctx); err != nil {
+			return "", err
+		}
+		err = d.mutate(ctx, w, "start", "POST", "/containers/"+container.ID+"/start", nil, nil)
 	}
 	if err != nil {
 		return "", err
@@ -324,4 +443,8 @@ func (d *Docker) Apply(ctx context.Context, w Workload) (string, error) {
 		}
 	}
 	return w.DesiredState, nil
+}
+
+func (c inspection) matchesResources(r Resources) bool {
+	return c.HostConfig.Memory == r.MemoryMiB*1024*1024 && c.HostConfig.MemorySwap == r.MemoryMiB*1024*1024 && c.HostConfig.NanoCPUs == r.CPUMillis*1_000_000
 }

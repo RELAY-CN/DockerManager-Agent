@@ -20,6 +20,15 @@ type Runner struct {
 	url, token, nodeID, engineID string
 	http                         *http.Client
 	docker                       *Docker
+	tasks                        map[string]*execution
+}
+
+type execution struct {
+	revision uint64
+	urgent   bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	retryAt  time.Time
 }
 
 // NewRunner 验证可信主控地址，禁用重定向以免向其他站点发送节点凭证。
@@ -81,12 +90,13 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 		identityErr = errors.New("Docker Engine identity changed; refusing workload mutations")
 	}
 	check, cancel = context.WithTimeout(ctx, 5*time.Second)
-	ready := identityErr == nil && r.docker.Ready(check)
+	ready := identityErr == nil && r.docker.Ready(check) && r.docker.resourceReady(check) == nil
 	cancel()
 	var node struct {
 		ID string `json:"id"`
 	}
 	body["ready"] = ready
+	body["resourceReports"] = true
 	if err := r.request(ctx, "POST", path, body, &node); err != nil {
 		return err
 	}
@@ -128,7 +138,13 @@ func wait(ctx context.Context, d time.Duration) bool {
 // Run 注册后持续收敛，ctx 取消时等待心跳退出，不停止现有游戏容器。
 func (r *Runner) Run(ctx context.Context) error {
 	for {
-		if err := r.heartbeat(ctx, "/register"); err == nil {
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := r.docker.negotiate(check)
+		cancel()
+		if err == nil {
+			err = r.heartbeat(ctx, "/register")
+		}
+		if err == nil {
 			break
 		} else {
 			slog.Warn("node registration failed", "error", err)
@@ -150,6 +166,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}()
 	defer workers.Wait()
 	defer r.http.CloseIdleConnections()
+	defer r.stopExecutions()
 	for {
 		if err := r.reconcile(ctx); err != nil {
 			slog.Warn("reconcile failed", "error", err)
@@ -161,6 +178,17 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) reconcile(ctx context.Context) error {
+	if err := r.checkEngine(ctx); err != nil {
+		for _, task := range r.tasks {
+			task.cancel()
+		}
+		return err
+	}
+	if r.tasks == nil {
+		r.tasks = map[string]*execution{}
+	}
+	latest := map[string]Workload{}
+	ordered := []Workload{}
 	after := ""
 	for {
 		var page struct {
@@ -177,40 +205,118 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			if w.NodeID != r.nodeID {
 				return errors.New("manager assigned another node's workload")
 			}
-			if err := r.checkEngine(ctx); err != nil {
-				return err
-			}
-			operation, cancel := context.WithTimeout(ctx, 5*time.Minute)
-			state, err := r.docker.Apply(operation, w)
-			cancel()
-			if identityErr := r.checkEngine(ctx); identityErr != nil {
-				return identityErr
-			}
-			report := Report{Revision: w.Revision, State: state}
-			if err != nil {
-				report.State = "error"
-				report.Error = err.Error()
-				if len(report.Error) > 1900 {
-					report.Error = report.Error[:1900]
-				}
-				slog.Warn("workload apply failed", "workloadId", w.ID, "revision", w.Revision, "error", err)
-			}
-			if err = r.request(ctx, "POST", "/workloads/"+w.ID+"/report", report, nil); err != nil {
-				var rejected *managerError
-				if errors.As(err, &rejected) && rejected.status == 409 {
-					continue
-				}
-				return err
-			}
+			latest[w.ID] = w
+			ordered = append(ordered, w)
 		}
 		if page.Next == "" {
-			return nil
+			break
 		}
 		if page.Next <= after {
 			return errors.New("manager returned a non-advancing cursor")
 		}
 		after = page.Next
 	}
+	active := map[bool]int{}
+	for id, task := range r.tasks {
+		w, exists := latest[id]
+		if !exists || w.Revision != task.revision {
+			task.cancel()
+		}
+		select {
+		case <-task.done:
+			if !exists {
+				delete(r.tasks, id)
+			}
+		default:
+			active[task.urgent]++
+		}
+	}
+	for _, w := range ordered {
+		if task := r.tasks[w.ID]; task != nil {
+			select {
+			case <-task.done:
+				if task.revision == w.Revision && time.Now().Before(task.retryAt) {
+					continue
+				}
+			default:
+				continue // 同一实例在取消完成前不得并行变更。
+			}
+		}
+		urgent := w.DesiredState != "running"
+		// 慢拉取最多占四个槽位；停止、删除始终有独立执行容量。
+		if active[urgent] >= 4 {
+			continue
+		}
+		operation, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		task := &execution{revision: w.Revision, urgent: urgent, cancel: cancel, done: make(chan struct{})}
+		r.tasks[w.ID] = task
+		active[urgent]++
+		go func() {
+			defer close(task.done)
+			defer cancel()
+			delay := time.Minute
+			if err := r.execute(operation, w); err != nil {
+				delay = 15 * time.Second
+				if operation.Err() == nil {
+					slog.Warn("workload reconciliation failed", "workloadId", w.ID, "error", err)
+				}
+			}
+			task.retryAt = time.Now().Add(delay)
+		}()
+	}
+	return nil
+}
+
+func (r *Runner) stopExecutions() {
+	for _, task := range r.tasks {
+		task.cancel()
+	}
+	for _, task := range r.tasks {
+		<-task.done
+	}
+}
+
+func (r *Runner) execute(ctx context.Context, w Workload) error {
+	current := func() error {
+		var latest Workload
+		if err := r.request(ctx, "GET", "/workloads/"+w.ID, nil, &latest); err != nil {
+			return err
+		}
+		if latest.NodeID != w.NodeID || latest.Revision != w.Revision || latest.DesiredState != w.DesiredState {
+			return errors.New("workload intent changed")
+		}
+		return r.checkEngine(ctx)
+	}
+	if err := current(); err != nil {
+		return err
+	}
+	state, err := r.docker.apply(ctx, w, current)
+	report := Report{Revision: w.Revision, State: state}
+	if err == nil && state != "deleted" {
+		container, inspectErr := r.docker.inspect(ctx, w)
+		if inspectErr == nil {
+			report.Resources = &Resources{CPUMillis: container.HostConfig.NanoCPUs / 1_000_000, MemoryMiB: container.HostConfig.Memory / (1024 * 1024)}
+		} else if !(state == "stopped" && isStatus(inspectErr, 404)) {
+			err = inspectErr
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if identityErr := r.checkEngine(ctx); identityErr != nil {
+		return identityErr
+	}
+	if err != nil {
+		report.State = "error"
+		report.Error = err.Error()
+		if len(report.Error) > 1900 {
+			report.Error = report.Error[:1900]
+		}
+	}
+	if requestErr := r.request(ctx, "POST", "/workloads/"+w.ID+"/report", report, nil); requestErr != nil {
+		return requestErr
+	}
+	return err
 }
 
 type managerError struct{ status int }

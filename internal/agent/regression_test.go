@@ -40,7 +40,7 @@ func TestRenamedContainerIsDeletedByLabel(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	d := &Docker{client: server.Client(), base: server.URL}
+	d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir()}
 	state, err := d.Apply(context.Background(), w)
 	if err != nil || state != "deleted" || !deleted {
 		t.Fatalf("expected renamed legacy container deleted: %s %v", state, err)
@@ -52,10 +52,11 @@ func TestRunnerContinuesPagesAfterStaleReport(t *testing.T) {
 	first.DesiredState = "deleted"
 	second := first
 	second.ID = strings.Repeat("c", 32)
-	pages, reports := 0, 0
+	pages := 0
+	var reports atomic.Int32
 	docker := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/info") {
-			fmt.Fprintln(out, `{"ID":"engine-original"}`)
+			fmt.Fprintln(out, `{"ID":"engine-original","MemoryLimit":true,"SwapLimit":true,"CPUCfsQuota":true,"PidsLimit":true}`)
 		} else if strings.HasSuffix(r.URL.Path, "/containers/json") {
 			fmt.Fprintln(out, `[]`)
 		} else {
@@ -68,12 +69,19 @@ func TestRunnerContinuesPagesAfterStaleReport(t *testing.T) {
 			t.Error("missing authentication")
 		}
 		if strings.HasSuffix(r.URL.Path, "/report") {
-			reports++
-			if reports == 1 {
+			if reports.Add(1) == 1 {
 				out.WriteHeader(409)
 			} else {
 				fmt.Fprintln(out, `{}`)
 			}
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/"+first.ID) {
+			json.NewEncoder(out).Encode(first)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/"+second.ID) {
+			json.NewEncoder(out).Encode(second)
 			return
 		}
 		pages++
@@ -84,7 +92,7 @@ func TestRunnerContinuesPagesAfterStaleReport(t *testing.T) {
 		}
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL})
+	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,8 +101,11 @@ func TestRunnerContinuesPagesAfterStaleReport(t *testing.T) {
 	if err = r.reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if pages != 2 || reports != 2 {
-		t.Fatalf("expected 2 pages and reports, got %d %d", pages, reports)
+	for _, task := range r.tasks {
+		<-task.done
+	}
+	if pages != 2 || reports.Load() != 2 {
+		t.Fatalf("expected 2 pages and reports, got %d %d", pages, reports.Load())
 	}
 }
 
@@ -109,7 +120,7 @@ func TestRunnerRejectsReplacementEngine(t *testing.T) {
 			if changed.Load() {
 				id = "replacement"
 			}
-			json.NewEncoder(out).Encode(map[string]string{"ID": id})
+			json.NewEncoder(out).Encode(map[string]any{"ID": id, "MemoryLimit": true, "SwapLimit": true, "CPUCfsQuota": true, "PidsLimit": true})
 		case "/_ping":
 			fmt.Fprint(out, "OK")
 		default:
@@ -131,7 +142,7 @@ func TestRunnerRejectsReplacementEngine(t *testing.T) {
 		json.NewEncoder(out).Encode(map[string]string{"id": nodeID})
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL})
+	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
