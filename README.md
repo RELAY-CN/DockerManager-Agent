@@ -6,6 +6,10 @@ Go 编写的节点执行器，主动连接 DockerManager 注册、发送心跳�
 
 Agent 仅通过 Unix socket 控制本机 Docker Engine。容器启用资源限制、no-new-privileges 和能力裁剪；每个工作负载使用独立 named volume。删除容器保留数据卷，离线时已有游戏容器继续运行。
 
+文件管理支持目录列表、文本读写、分块上传下载、建目录、重命名、删除文件或空目录。单文件限 100 MiB、目录列表限 1000 项，编辑限 1 MiB；路径限制在实例默认 local 卷内，拒绝链接、硬链接、特殊文件和跨挂载。上传校验 SHA-256 后原子替换，同目录最多 4 个未完成上传，新上传会回收超过两分钟的暂存。游戏控制台轮询最近日志并向游戏进程 stdin 写入命令，不创建 Shell。
+
+跨节点迁移要求两端 `migrationSupported=true`。源先停止、归档并删除容器但保留卷，目标校验归档后原子恢复并等待主控切换。归档限 10 GiB、10 万项，只包含普通文件和目录；需要源/主控/目标有足够临时空间。失败时不自动回源，修复节点空间、网络或镜像问题后重试原迁移；目标已有数据必须与归档一致。确认后自动清理中转归档，源卷由管理员按保留策略回收。
+
 ## 编译
 
 需要 Go 1.24+、Python 3.9+。
@@ -38,6 +42,8 @@ sudo python3 deploy.py \
 下载 URL 为 `https://downloads.example.com/agent/dockermanager-agent_v0.1.0_linux_amd64.tar.gz`。下载前缀可以包含任意目录；`--manager-url` 只接受根 origin，Agent 固定调用 `/api/v1/agent/*`。未带协议默认 HTTPS，仅 loopback 允许 HTTP。用 `--print-url` 检查下载路径，用 `--archive <包>` 本地安装，或用 `--sha256 <可信摘要>` 校验下载包。
 
 默认 `DM_DOCKER_SOCKET=/var/run/docker.sock`。服务以 root 运行，因为控制 Docker 等同主机管理权限。节点凭证只能操作分配给自己的工作负载。一个 Docker Engine 只能绑定一个节点身份；进程锁和服务管理防止同机双 Agent。
+
+systemd unit 允许写 `/var/lib/docker/volumes`。使用自定义 Docker data-root 时，应通过 unit override 为实际卷父目录加入 `ReadWritePaths`，否则文件和迁移操作会明确失败。升级时确认该路径权限；不要为容器开放 Docker socket。
 
 部署后执行 `systemctl status dockermanager-agent` 并在主控面板确认节点已注册、心跳新鲜且 Docker 就绪；systemd active 不等于远端注册成功。日志可用 `journalctl -u dockermanager-agent` 查看。
 

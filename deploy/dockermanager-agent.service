@@ -22,6 +22,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/dockermanager-agent
+ReadWritePaths=-/var/lib/docker/volumes
 
 [Install]
 WantedBy=multi-user.target

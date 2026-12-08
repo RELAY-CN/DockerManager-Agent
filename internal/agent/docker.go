@@ -248,6 +248,19 @@ func (d *Docker) volume(ctx context.Context, w Workload) error {
 }
 
 func (d *Docker) pull(ctx context.Context, image string) error {
+	// 镜像固定为内容摘要；已验证的本地缓存无需再次访问仓库，避免重启依赖外网。
+	var cached struct{ RepoDigests []string }
+	err := d.json(ctx, "GET", "/images/"+url.PathEscape(image)+"/json", nil, &cached)
+	if err == nil {
+		for _, digest := range cached.RepoDigests {
+			if digest == image {
+				return nil
+			}
+		}
+	}
+	if err != nil && !isStatus(err, 404) {
+		return err
+	}
 	r, err := d.request(ctx, "POST", "/images/create?fromImage="+url.QueryEscape(image), nil)
 	if err != nil {
 		return err

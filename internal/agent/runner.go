@@ -21,6 +21,7 @@ type Runner struct {
 	http                         *http.Client
 	docker                       *Docker
 	tasks                        map[string]*execution
+	controlLocks                 [256]sync.Mutex
 }
 
 type execution struct {
@@ -29,6 +30,16 @@ type execution struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	retryAt  time.Time
+}
+
+type controlCommand struct {
+	ID         string    `json:"id"`
+	Kind       string    `json:"kind"`
+	WorkloadID string    `json:"workloadId"`
+	NodeID     string    `json:"nodeId"`
+	Revision   uint64    `json:"revision"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+	Payload    []byte    `json:"payload"`
 }
 
 // NewRunner 验证可信主控地址，禁用重定向以免向其他站点发送节点凭证。
@@ -61,7 +72,13 @@ func (r *Runner) request(ctx context.Context, method, path string, body, out any
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Content-Type", "application/json")
-	res, e := r.http.Do(req)
+	client := r.http
+	if strings.HasPrefix(path, "/migrations/") && strings.HasSuffix(path, "/complete") {
+		copy := *r.http
+		copy.Timeout = 5 * time.Minute
+		client = &copy
+	}
+	res, e := client.Do(req)
 	if e != nil {
 		return e
 	}
@@ -97,6 +114,7 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 	}
 	body["ready"] = ready
 	body["resourceReports"] = true
+	body["migrationSupported"] = true
 	if err := r.request(ctx, "POST", path, body, &node); err != nil {
 		return err
 	}
@@ -164,7 +182,25 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 		}
 	}()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		for ctx.Err() == nil {
+			err := r.processCommand(ctx)
+			if err == nil {
+				continue
+			}
+			if !isManagerStatus(err, 404) && ctx.Err() == nil {
+				slog.Warn("control command failed", "error", err)
+			}
+			if !wait(ctx, 250*time.Millisecond) {
+				return
+			}
+		}
+	}()
 	defer workers.Wait()
+	workers.Add(1)
+	go func() { defer workers.Done(); r.migrations(ctx) }()
 	defer r.http.CloseIdleConnections()
 	defer r.stopExecutions()
 	for {
@@ -175,6 +211,78 @@ func (r *Runner) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+func isManagerStatus(err error, status int) bool {
+	var e *managerError
+	return errors.As(err, &e) && e.status == status
+}
+
+func (r *Runner) processCommand(ctx context.Context) error {
+	var command controlCommand
+	if err := r.request(ctx, "GET", "/commands/next", nil, &command); err != nil {
+		return err
+	}
+	if !idPattern.MatchString(command.ID) || command.NodeID != r.nodeID {
+		return errors.New("invalid or expired control command")
+	}
+	output, commandErr := r.executeCommand(ctx, command)
+	body := map[string]any{"success": commandErr == nil, "error": errorText(commandErr), "result": output}
+	// 只重试回执，不能重放可能已改变游戏状态的输入。
+	var receiptErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		receiptErr = r.request(ctx, "POST", "/commands/"+command.ID+"/complete", body, nil)
+		if receiptErr == nil || isManagerStatus(receiptErr, 409) || !wait(ctx, 250*time.Millisecond) {
+			return receiptErr
+		}
+	}
+	return receiptErr
+}
+
+func (r *Runner) executeCommand(ctx context.Context, command controlCommand) ([]byte, error) {
+	if !idPattern.MatchString(command.WorkloadID) || command.Revision == 0 || !command.ExpiresAt.After(time.Now()) {
+		return nil, errors.New("invalid or expired control command")
+	}
+	unlock := r.lockControl(command.WorkloadID)
+	defer unlock()
+	operationCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	operationCtx, deadlineCancel := context.WithDeadline(operationCtx, command.ExpiresAt)
+	defer deadlineCancel()
+	if err := r.checkEngine(operationCtx); err != nil {
+		return nil, err
+	}
+	var workload Workload
+	if err := r.request(operationCtx, "GET", "/workloads/"+command.WorkloadID, nil, &workload); err != nil {
+		return nil, err
+	}
+	if workload.ID != command.WorkloadID || workload.NodeID != command.NodeID || workload.Revision != command.Revision || workload.DesiredState == "deleted" {
+		return nil, errors.New("control command revision does not match workload")
+	}
+	var output bytes.Buffer
+	var commandErr error
+	switch command.Kind {
+	case "console":
+		commandErr = r.docker.SendConsoleCommand(operationCtx, workload, command.Payload)
+	case "logs":
+		commandErr = r.docker.ConsoleLogs(operationCtx, workload, string(command.Payload), &output)
+	case "file":
+		return r.docker.Files(operationCtx, workload, command.Payload)
+	default:
+		commandErr = errors.New("unsupported control command")
+	}
+	return output.Bytes(), commandErr
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	if len(message) > 1900 {
+		return message[:1900]
+	}
+	return message
 }
 
 func (r *Runner) reconcile(ctx context.Context) error {
@@ -277,6 +385,9 @@ func (r *Runner) stopExecutions() {
 }
 
 func (r *Runner) execute(ctx context.Context, w Workload) error {
+	// 与迁移和文件操作共享锁，不能把仍在执行的变更误判为重启遗留。
+	unlock := r.lockControl(w.ID)
+	defer unlock()
 	current := func() error {
 		var latest Workload
 		if err := r.request(ctx, "GET", "/workloads/"+w.ID, nil, &latest); err != nil {
