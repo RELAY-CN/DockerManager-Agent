@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -36,6 +38,56 @@ func (d *Docker) clearMutation(id string) error {
 	return d.syncState()
 }
 
+func (d *Docker) restartRecord(id string) string { return filepath.Join(d.stateDir, id+".restart") }
+
+// restartDone 报告当前修订的重启是否已经执行。
+func (d *Docker) restartDone(w Workload) (bool, error) {
+	data, err := os.ReadFile(d.restartRecord(w.ID))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(data)) == strconv.FormatUint(w.Revision, 10), nil
+}
+
+// markRestarted 在重启或启动确认后持久记录修订，避免每分钟复核时重复重启。
+func (d *Docker) markRestarted(w Workload) error {
+	if done, err := d.restartDone(w); err != nil || done {
+		return err
+	}
+	if err := os.MkdirAll(d.stateDir, 0700); err != nil {
+		return err
+	}
+	temporary := d.restartRecord(w.ID) + ".tmp"
+	f, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(strconv.FormatUint(w.Revision, 10))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(temporary, d.restartRecord(w.ID)); err != nil {
+		return err
+	}
+	return d.syncState()
+}
+
+func (d *Docker) clearRestarted(id string) error {
+	if err := os.Remove(d.restartRecord(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // recoverMutation 以实际结果恢复未收到响应的变更；未知结果不能被 404 当成删除成功。
 func (d *Docker) recoverMutation(w Workload, container inspection, inspectErr error) error {
 	data, err := os.ReadFile(d.marker(w.ID))
@@ -58,6 +110,9 @@ func (d *Docker) recoverMutation(w Workload, container inspection, inspectErr er
 			confirmed = container.State.Running
 		case "stop":
 			confirmed = !container.State.Running
+		case "restart":
+			// 重启结果只能以容器仍在运行判断；随后写入记录，未写入时宁可再重启一次。
+			confirmed = container.State.Running
 		case "update":
 			// HostConfig 先于运行时更新，未知 update 只能由运维核对。
 			confirmed = false

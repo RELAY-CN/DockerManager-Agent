@@ -115,6 +115,7 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 	body["ready"] = ready
 	body["resourceReports"] = true
 	body["migrationSupported"] = true
+	body["powerActions"] = true
 	if err := r.request(ctx, "POST", path, body, &node); err != nil {
 		return err
 	}

@@ -30,12 +30,16 @@ type Spec struct {
 
 // Workload 包含当前期望修订，节点只回报自己观察到的结果。
 type Workload struct {
-	ID           string     `json:"id"`
-	Spec         Spec       `json:"spec"`
-	NodeID       string     `json:"nodeId"`
-	DesiredState string     `json:"desiredState"`
-	Revision     uint64     `json:"revision"`
-	Resources    *Resources `json:"resources,omitempty"`
+	ID           string `json:"id"`
+	Spec         Spec   `json:"spec"`
+	NodeID       string `json:"nodeId"`
+	DesiredState string `json:"desiredState"`
+	Revision     uint64 `json:"revision"`
+	// RestartRevision 等于 Revision 时保持运行并重启一次容器。
+	RestartRevision uint64 `json:"restartRevision,omitempty"`
+	// ForceStopRevision 等于 Revision 时以零等待停止容器。
+	ForceStopRevision uint64     `json:"forceStopRevision,omitempty"`
+	Resources         *Resources `json:"resources,omitempty"`
 }
 
 // Resources 是控制面已预留的可变 CPU/内存目标，初始 Spec 用于身份核对。

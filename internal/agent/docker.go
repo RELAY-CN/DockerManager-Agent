@@ -335,6 +335,15 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error) e
 	return err
 }
 
+// stopPath 返回停止请求路径；强制停止修订使用零等待，其余给游戏 30 秒保存数据。
+func stopPath(w Workload, id string) string {
+	timeout := 30
+	if w.ForceStopRevision == w.Revision {
+		timeout = 0
+	}
+	return "/containers/" + id + "/stop?t=" + strconv.Itoa(timeout)
+}
+
 // Apply 幂等收敛一个修订。删除只移除核实归属的容器，永不删除数据卷。
 func (d *Docker) Apply(ctx context.Context, w Workload) (string, error) {
 	return d.apply(ctx, w, func() error { return ctx.Err() })
@@ -356,7 +365,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 			return "", err
 		}
 		if container.State.Running {
-			if err = d.mutate(ctx, w, "stop", "POST", "/containers/"+container.ID+"/stop?t=30", nil, nil); err != nil && !isStatus(err, 404) {
+			if err = d.mutate(ctx, w, "stop", "POST", stopPath(w, container.ID), nil, nil); err != nil && !isStatus(err, 404) {
 				return "", err
 			}
 		}
@@ -367,7 +376,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 		// 删除响应成功后确认名称也消失，避免不明确的执行结果释放主控容量。
 		_, err = d.inspect(ctx, w)
 		if isStatus(err, 404) {
-			return "deleted", nil
+			return "deleted", d.clearRestarted(w.ID)
 		}
 		if err == nil {
 			return "", errors.New("container still exists after deletion")
@@ -391,7 +400,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	}
 	// 停止不能被资源更新失败挡住，否则到期实例可能继续运行。
 	if w.DesiredState == "stopped" && container.State.Running {
-		if err = d.mutate(ctx, w, "stop", "POST", "/containers/"+container.ID+"/stop?t=30", nil, nil); err != nil {
+		if err = d.mutate(ctx, w, "stop", "POST", stopPath(w, container.ID), nil, nil); err != nil {
 			return "", err
 		}
 	}
@@ -422,6 +431,24 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 			return "", errors.New("Docker resource limits do not match reservation")
 		}
 	}
+	// 重启按修订只执行一次；容器已停止时走下面的启动路径，同样视为完成本次重启。
+	if w.DesiredState == "running" && w.RestartRevision == w.Revision && container.State.Running {
+		done, doneErr := d.restartDone(w)
+		if doneErr != nil {
+			return "", doneErr
+		}
+		if !done {
+			if err = current(); err != nil {
+				return "", err
+			}
+			if err = d.mutate(ctx, w, "restart", "POST", "/containers/"+container.ID+"/restart?t=30", nil, nil); err != nil {
+				return "", err
+			}
+			if container, err = d.inspect(ctx, w); err != nil {
+				return "", err
+			}
+		}
+	}
 	if w.DesiredState == "running" && !container.State.Running {
 		if err = current(); err != nil {
 			return "", err
@@ -440,6 +467,11 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	}
 	if container.State.Running != (w.DesiredState == "running") {
 		return "", errors.New("container has not reached the requested power state")
+	}
+	if w.DesiredState == "running" && w.RestartRevision == w.Revision {
+		if err = d.markRestarted(w); err != nil {
+			return "", err
+		}
 	}
 	if container.State.Running {
 		for _, p := range w.Spec.Ports {
