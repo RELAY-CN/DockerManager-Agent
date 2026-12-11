@@ -359,7 +359,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	}
 	if w.DesiredState == "deleted" {
 		if isStatus(err, 404) {
-			return "deleted", nil
+			return "deleted", d.clearRestarted(w.ID)
 		}
 		if err != nil {
 			return "", err
@@ -431,20 +431,28 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 			return "", errors.New("Docker resource limits do not match reservation")
 		}
 	}
-	// 重启按修订只执行一次；容器已停止时走下面的启动路径，同样视为完成本次重启。
-	if w.DesiredState == "running" && w.RestartRevision == w.Revision && container.State.Running {
+	if w.DesiredState == "running" && w.RestartRevision == w.Revision {
 		done, doneErr := d.restartDone(w)
 		if doneErr != nil {
 			return "", doneErr
 		}
 		if !done {
-			if err = current(); err != nil {
-				return "", err
+			if container.State.Running {
+				if err = current(); err != nil {
+					return "", err
+				}
+				if err = d.mutate(ctx, w, "stop", "POST", stopPath(w, container.ID), nil, nil); err != nil {
+					return "", err
+				}
+				if container, err = d.inspect(ctx, w); err != nil {
+					return "", err
+				}
+				if container.State.Running {
+					return "", errors.New("container still running after restart stop")
+				}
 			}
-			if err = d.mutate(ctx, w, "restart", "POST", "/containers/"+container.ID+"/restart?t=30", nil, nil); err != nil {
-				return "", err
-			}
-			if container, err = d.inspect(ctx, w); err != nil {
+			// 先确认旧进程已停止并落盘，再走幂等启动。丢失启动回执也不会再次停服。
+			if err = d.markRestarted(w); err != nil {
 				return "", err
 			}
 		}
@@ -467,11 +475,6 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	}
 	if container.State.Running != (w.DesiredState == "running") {
 		return "", errors.New("container has not reached the requested power state")
-	}
-	if w.DesiredState == "running" && w.RestartRevision == w.Revision {
-		if err = d.markRestarted(w); err != nil {
-			return "", err
-		}
 	}
 	if container.State.Running {
 		for _, p := range w.Spec.Ports {

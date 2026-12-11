@@ -13,7 +13,7 @@ import (
 
 type fakeEngine struct {
 	exists, running, volume bool
-	restarts                int
+	starts                  int
 	stopTimeouts            []string
 	labels, volumeLabels    map[string]string
 }
@@ -52,10 +52,11 @@ func (f *fakeEngine) handler(t *testing.T) http.HandlerFunc {
 			rw.WriteHeader(201)
 			fmt.Fprintln(rw, `{"Id":"container-id"}`)
 		case strings.HasSuffix(path, "/start"):
+			f.starts++
 			f.running = true
 			rw.WriteHeader(204)
 		case strings.HasSuffix(path, "/restart"):
-			f.restarts++
+			f.starts++
 			rw.WriteHeader(204)
 		case strings.HasSuffix(path, "/stop"):
 			f.stopTimeouts = append(f.stopTimeouts, r.URL.Query().Get("t"))
@@ -85,10 +86,11 @@ func TestRestartRunsOncePerRevisionAndKillSkipsGracePeriod(t *testing.T) {
 	w.Revision, w.RestartRevision = 2, 2
 	apply("running")
 	apply("running") // 每分钟复核不得重复重启。
-	if engine.restarts != 1 {
-		t.Fatalf("expected one restart, got %d", engine.restarts)
+	if engine.starts != 2 {
+		t.Fatalf("expected initial start and one restart, got %d starts", engine.starts)
 	}
 
+	engine.stopTimeouts = nil
 	w.Revision, w.DesiredState, w.ForceStopRevision = 3, "stopped", 3
 	apply("stopped")
 	w.Revision, w.DesiredState = 4, "running"
@@ -103,12 +105,51 @@ func TestRestartRunsOncePerRevisionAndKillSkipsGracePeriod(t *testing.T) {
 	w.Revision, w.DesiredState, w.RestartRevision = 6, "running", 6
 	apply("running")
 	apply("running")
-	if engine.restarts != 1 {
-		t.Fatalf("start must satisfy restart of a stopped container, restarts=%d", engine.restarts)
+	if engine.starts != 4 {
+		t.Fatalf("start must satisfy restart of a stopped container, got %d starts", engine.starts)
 	}
 }
 
-func TestUnconfirmedRestartRecoversFromRunningState(t *testing.T) {
+func TestRestartRecoversAfterLostPowerResponse(t *testing.T) {
+	for _, lost := range []string{"/stop", "/start"} {
+		t.Run(lost[1:], func(t *testing.T) {
+			engine := &fakeEngine{}
+			handler := engine.handler(t)
+			drop := false
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				if drop && strings.HasSuffix(r.URL.Path, lost) {
+					drop = false
+					handler(httptest.NewRecorder(), r)
+					panic(http.ErrAbortHandler) // Docker 已执行，Agent 收不到响应。
+				}
+				handler(rw, r)
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			d := &Docker{client: server.Client(), base: server.URL, stateDir: dir}
+			w := workloadFixture()
+			if _, err := d.Apply(context.Background(), w); err != nil {
+				t.Fatal(err)
+			}
+			w.Revision, w.RestartRevision = 2, 2
+			drop = true
+			if _, err := d.Apply(context.Background(), w); err == nil {
+				t.Fatalf("expected lost %s response", lost)
+			}
+			d = &Docker{client: server.Client(), base: server.URL, stateDir: dir}
+			for i := 0; i < 2; i++ {
+				if state, err := d.Apply(context.Background(), w); err != nil || state != "running" {
+					t.Fatalf("resume: got %s, %v", state, err)
+				}
+			}
+			if engine.starts != 2 || strings.Join(engine.stopTimeouts, ",") != "30" {
+				t.Fatalf("wanted one graceful restart, got %d starts and timeouts %v", engine.starts, engine.stopTimeouts)
+			}
+		})
+	}
+}
+
+func TestLegacyUnconfirmedRestartRequiresReconciliation(t *testing.T) {
 	engine := &fakeEngine{}
 	server := httptest.NewServer(engine.handler(t))
 	defer server.Close()
@@ -127,7 +168,10 @@ func TestUnconfirmedRestartRecoversFromRunningState(t *testing.T) {
 		t.Fatal("unconfirmed restart with a stopped container must not be treated as done")
 	}
 	engine.running = true
-	if state, err := d.Apply(context.Background(), w); err != nil || state != "running" {
-		t.Fatalf("running container confirms restart marker: %s %v", state, err)
+	if _, err := d.Apply(context.Background(), w); err == nil {
+		t.Fatal("a running container does not prove the old restart finished")
+	}
+	if engine.starts != 1 {
+		t.Fatal("ambiguous legacy restart must not be repeated")
 	}
 }

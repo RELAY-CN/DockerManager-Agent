@@ -40,7 +40,7 @@ func (d *Docker) clearMutation(id string) error {
 
 func (d *Docker) restartRecord(id string) string { return filepath.Join(d.stateDir, id+".restart") }
 
-// restartDone 报告当前修订的重启是否已经执行。
+// restartDone 表示该修订已结束旧进程，之后只需收敛到运行状态。
 func (d *Docker) restartDone(w Workload) (bool, error) {
 	data, err := os.ReadFile(d.restartRecord(w.ID))
 	if errors.Is(err, os.ErrNotExist) {
@@ -52,7 +52,7 @@ func (d *Docker) restartDone(w Workload) (bool, error) {
 	return strings.TrimSpace(string(data)) == strconv.FormatUint(w.Revision, 10), nil
 }
 
-// markRestarted 在重启或启动确认后持久记录修订，避免每分钟复核时重复重启。
+// markRestarted 以原子替换保存修订，兼容旧版本写入的已完成记录。
 func (d *Docker) markRestarted(w Workload) error {
 	if done, err := d.restartDone(w); err != nil || done {
 		return err
@@ -110,9 +110,6 @@ func (d *Docker) recoverMutation(w Workload, container inspection, inspectErr er
 			confirmed = container.State.Running
 		case "stop":
 			confirmed = !container.State.Running
-		case "restart":
-			// 重启结果只能以容器仍在运行判断；随后写入记录，未写入时宁可再重启一次。
-			confirmed = container.State.Running
 		case "update":
 			// HostConfig 先于运行时更新，未知 update 只能由运维核对。
 			confirmed = false

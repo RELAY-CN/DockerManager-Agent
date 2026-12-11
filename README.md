@@ -53,6 +53,8 @@ systemd unit 允许写 `/var/lib/docker/volumes`。使用自定义 Docker data-r
 
 `/var/lib/dockermanager-agent/pending` 保存已发出但结果未确认的 Docker 变更，systemd 的 `StateDirectory` 保留该目录。断连或 Agent 重启后先核对实际结果，无法确认时保留容量与订单，禁止凭 404 提前退款。资源更新响应丢失时，即使 `HostConfig` 已显示新额度，也不能证明运行时更新完成，必须人工核对。若日志持续出现 `unconfirmed Docker`，管理员应先禁用该节点调度、停止 Agent 并重启 Docker，确保旧 Docker 请求不再执行；核对标记对应的容器归属、实际状态及 cgroup 额度后才可移除对应标记，再启动 Agent。不要清空整个目录；Docker 重启会影响该主机上的容器，应安排维护窗口。
 
+游戏重启先给当前进程 30 秒退出，Agent 确认停止并记录修订后启动容器。如果 Agent 在两步之间中断，恢复时继续启动。旧版遗留的 `unconfirmed Docker restart` 只有动作名，运行状态无法证明那次重启是否生效，需要按上面的步骤人工核对。
+
 同一部署命令改版本号即可升级。安装器保留现有配置和 Docker 卷，停止旧进程后切换版本；启动失败尝试回退。修改主控地址或节点凭证需要管理员编辑原配置，升级参数不会覆盖已有配置。旧发布目录保留，不自动删除。
 
 不要把 Docker socket 暴露给容器，也不要把 Agent 节点凭证分发给终端客户。节点失联不表示已隔离；带数据迁移前必须先阻断旧节点写入、备份并验证恢复。
