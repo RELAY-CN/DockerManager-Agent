@@ -121,3 +121,45 @@ func TestStoppedMissingContainerDoesNotPull(t *testing.T) {
 		t.Fatalf("expected absent stopped: %s %v", state, err)
 	}
 }
+
+func TestMissingUpgradedContainerCannotConfirmOrRepeatStop(t *testing.T) {
+	w := workloadFixture()
+	w.DesiredState = "stopped"
+	w.Resources = &Resources{CPUMillis: 750, MemoryMiB: 192}
+	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		switch strings.TrimPrefix(req.URL.Path, dockerAPI) {
+		case "/info":
+			fmt.Fprint(out, `{"ID":"stable"}`)
+		case "/containers/json":
+			fmt.Fprint(out, `[]`)
+		default:
+			http.Error(out, "absent", 404)
+		}
+	}))
+	defer engine.Close()
+	var reports atomic.Int32
+	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.Method == "POST" {
+			reports.Add(1)
+			var report Report
+			if err := json.NewDecoder(req.Body).Decode(&report); err != nil || report.State != "error" || report.Error == "" {
+				t.Errorf("missing resource evidence: %+v %v", report, err)
+			}
+		}
+		json.NewEncoder(out).Encode(w)
+	}))
+	defer manager.Close()
+	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.nodeID, r.engineID = w.NodeID, "stable"
+	if err = r.execute(context.Background(), w); err == nil || reports.Load() != 1 {
+		t.Fatalf("unconfirmed upgrade: %v", err)
+	}
+	confirmed := w
+	confirmed.ObservedState, confirmed.ObservedRevision = "stopped", w.Revision
+	if err = r.execute(context.Background(), confirmed); err != nil || reports.Load() != 1 {
+		t.Fatalf("repeated stop after source removal: %v", err)
+	}
+}

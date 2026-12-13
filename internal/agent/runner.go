@@ -22,6 +22,7 @@ type Runner struct {
 	docker                       *Docker
 	tasks                        map[string]*execution
 	controlLocks                 [256]sync.Mutex
+	metrics                      metricSampler
 }
 
 type execution struct {
@@ -110,13 +111,25 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 	ready := identityErr == nil && r.docker.Ready(check) && r.docker.resourceReady(check) == nil
 	cancel()
 	var node struct {
-		ID string `json:"id"`
+		ID               string `json:"id"`
+		MetricsSupported bool   `json:"metricsSupported"`
 	}
 	body["ready"] = ready
 	body["resourceReports"] = true
 	body["migrationSupported"] = true
 	body["powerActions"] = true
-	if err := r.request(ctx, "POST", path, body, &node); err != nil {
+	samples := r.metrics.take()
+	if ready && path == "/heartbeat" && len(samples) > 0 {
+		body["metrics"] = samples
+	}
+	err := r.request(ctx, "POST", path, body, &node)
+	if isManagerStatus(err, http.StatusBadRequest) && body["metrics"] != nil {
+		// 主控回滚时旧版会拒绝未知字段，仅重试不含统计的幂等心跳。
+		slog.Warn("manager rejected metrics, renegotiating heartbeat")
+		delete(body, "metrics")
+		err = r.request(ctx, "POST", path, body, &node)
+	}
+	if err != nil {
 		return err
 	}
 	if !idPattern.MatchString(node.ID) || (r.nodeID != "" && r.nodeID != node.ID) {
@@ -126,6 +139,7 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 		r.nodeID = node.ID
 		r.engineID = id
 	}
+	r.metrics.supported.Store(ready && node.MetricsSupported)
 	return identityErr
 }
 
@@ -173,7 +187,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 	slog.Info("node registered", "nodeId", r.nodeID)
+	r.metrics.jobs = make(chan []Workload)
 	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		r.sampleMetrics(ctx)
+	}()
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
@@ -325,6 +345,13 @@ func (r *Runner) reconcile(ctx context.Context) error {
 		}
 		after = page.Next
 	}
+	// 采样只读本轮完整快照，不能占用电源执行槽位或等待慢 Engine。
+	if r.metrics.supported.Load() {
+		select {
+		case r.metrics.jobs <- ordered:
+		default:
+		}
+	}
 	active := map[bool]int{}
 	for id, task := range r.tasks {
 		w, exists := latest[id]
@@ -408,7 +435,15 @@ func (r *Runner) execute(ctx context.Context, w Workload) error {
 		container, inspectErr := r.docker.inspect(ctx, w)
 		if inspectErr == nil {
 			report.Resources = &Resources{CPUMillis: container.HostConfig.NanoCPUs / 1_000_000, MemoryMiB: container.HostConfig.Memory / (1024 * 1024)}
-		} else if !(state == "stopped" && isStatus(inspectErr, 404)) {
+		} else if state == "stopped" && isStatus(inspectErr, 404) {
+			// 迁移归档后会移除已确认停止的源容器。未确认的升配仍需实际额度证据。
+			if w.ObservedRevision == w.Revision && w.ObservedState == "stopped" {
+				return nil
+			}
+			if w.Resources != nil {
+				err = errors.New("missing stopped container cannot confirm resource limits")
+			}
+		} else {
 			err = inspectErr
 		}
 	}
