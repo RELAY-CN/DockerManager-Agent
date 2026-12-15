@@ -42,7 +42,7 @@ func (d *Docker) attachConsole(ctx context.Context, w Workload, input io.Reader,
 	if err != nil {
 		return err
 	}
-	if !container.State.Running {
+	if !container.gameRunning() {
 		return errors.New("console requires a running container")
 	}
 	inputBytes, err := readConsoleInput(input)

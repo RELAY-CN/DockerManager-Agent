@@ -178,8 +178,10 @@ type inspection struct {
 	ID     string                             `json:"Id"`
 	Config struct{ Labels map[string]string } `json:"Config"`
 	State  struct {
-		Running   bool
-		StartedAt string
+		Running    bool
+		Paused     bool
+		Restarting bool
+		StartedAt  string
 	} `json:"State"`
 	HostConfig struct {
 		Memory     int64
@@ -493,8 +495,23 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	if err != nil {
 		return "", err
 	}
-	if container.State.Running != (w.DesiredState == "running") {
-		return "", errors.New("container has not reached the requested power state")
+	if err := container.verifyApplied(w); err != nil {
+		return "", err
+	}
+	return w.DesiredState, nil
+}
+
+// Docker 暂停或自动重启时仍可能标记 Running，停止和迁移仍需按原始标志防止双写。
+func (c inspection) gameRunning() bool {
+	return c.State.Running && !c.State.Paused && !c.State.Restarting
+}
+
+func (container inspection) verifyApplied(w Workload) error {
+	if (w.DesiredState == "running" && !container.gameRunning()) || (w.DesiredState == "stopped" && container.State.Running) {
+		return errors.New("container has not reached the requested power state")
+	}
+	if !container.matchesResources(w.resources()) {
+		return errors.New("Docker resource limits do not match reservation")
 	}
 	if container.State.Running {
 		for _, p := range w.Spec.Ports {
@@ -506,11 +523,11 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 				}
 			}
 			if !ok {
-				return "", errors.New("published ports do not match reserved ports")
+				return errors.New("published ports do not match reserved ports")
 			}
 		}
 	}
-	return w.DesiredState, nil
+	return nil
 }
 
 func (c inspection) matchesResources(r Resources) bool {

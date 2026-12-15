@@ -160,7 +160,7 @@ func (d *Docker) sample(ctx context.Context, w Workload, prev cpuBaseline) (work
 	if err != nil {
 		return value, cpuBaseline{}, false, err
 	}
-	if !c.State.Running {
+	if !c.gameRunning() {
 		return value, cpuBaseline{}, false, errors.New("container not running")
 	}
 	var stats struct {

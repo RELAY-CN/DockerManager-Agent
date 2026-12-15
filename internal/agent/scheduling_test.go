@@ -158,6 +158,103 @@ func TestStoppedMissingContainerDoesNotPull(t *testing.T) {
 	}
 }
 
+func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
+	for _, mode := range []string{"exited", "started", "resources", "ports"} {
+		t.Run(mode, func(t *testing.T) {
+			w := workloadFixture()
+			if mode == "started" {
+				w.DesiredState = "stopped"
+			}
+			var reads atomic.Int32
+			engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if strings.HasSuffix(req.URL.Path, "/info") {
+					fmt.Fprint(out, `{"ID":"stable"}`)
+					return
+				}
+				if !strings.HasSuffix(req.URL.Path, "/containers/dm-"+w.ID+"/json") {
+					t.Errorf("unexpected Docker call: %s", req.URL)
+					http.Error(out, "unexpected", 500)
+					return
+				}
+				f := fakeEngine{exists: true, running: w.DesiredState == "running", labels: labelsFor(w)}
+				if reads.Add(1) < 3 {
+					f.handler(t)(out, req)
+					return
+				}
+				// 收敛检查已通过，回执取证时容器才发生变化。
+				rec := httptest.NewRecorder()
+				f.handler(t)(rec, req)
+				var c inspection
+				if err := json.NewDecoder(rec.Body).Decode(&c); err != nil {
+					t.Error(err)
+				}
+				switch mode {
+				case "resources":
+					c.HostConfig.MemorySwap = 0
+				case "ports":
+					c.NetworkSettings.Ports = nil
+				default:
+					c.State.Running = !c.State.Running
+				}
+				json.NewEncoder(out).Encode(c)
+			}))
+			defer engine.Close()
+			var reports atomic.Int32
+			manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if req.Method == "POST" {
+					reports.Add(1)
+					var report Report
+					if err := json.NewDecoder(req.Body).Decode(&report); err != nil || report.State != "error" || report.Error == "" || report.Revision != w.Revision {
+						t.Errorf("unconfirmed report: %+v %v", report, err)
+					}
+				}
+				json.NewEncoder(out).Encode(w)
+			}))
+			defer manager.Close()
+			r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.nodeID, r.engineID = w.NodeID, "stable"
+			if err := r.execute(t.Context(), w); err == nil || reports.Load() != 1 || reads.Load() != 3 {
+				t.Fatalf("expected one error report after drift: %v", err)
+			}
+		})
+	}
+}
+
+func TestPausedOrRestartingIsNotAnActiveGame(t *testing.T) {
+	for _, status := range []string{"Paused", "Restarting"} {
+		t.Run(status, func(t *testing.T) {
+			w := workloadFixture()
+			w.Spec.Ports = nil
+			engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if !strings.HasSuffix(req.URL.Path, "/containers/dm-"+w.ID+"/json") {
+					t.Errorf("unexpected Docker call: %s", req.URL)
+					http.Error(out, "unexpected", 500)
+					return
+				}
+				json.NewEncoder(out).Encode(map[string]any{
+					"Id": "game", "Config": map[string]any{"Labels": labelsFor(w)},
+					"State":      map[string]bool{"Running": true, status: true},
+					"HostConfig": map[string]int64{"Memory": 128 << 20, "MemorySwap": 128 << 20, "NanoCpus": 500_000_000},
+				})
+			}))
+			defer engine.Close()
+			d := &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()}
+			if state, err := d.Apply(t.Context(), w); err == nil || state != "" {
+				t.Errorf("confirmed %s game as %q", status, state)
+			}
+			if _, _, ok, err := d.sample(t.Context(), w, cpuBaseline{}); err == nil || ok {
+				t.Error("accepted inactive game sample")
+			}
+			if err := d.SendConsoleCommand(t.Context(), w, []byte("hello")); err == nil || !strings.Contains(err.Error(), "running container") {
+				t.Errorf("expected console rejection, got %v", err)
+			}
+		})
+	}
+}
+
 func TestMissingUpgradedContainerCannotConfirmOrRepeatStop(t *testing.T) {
 	w := workloadFixture()
 	w.DesiredState = "stopped"

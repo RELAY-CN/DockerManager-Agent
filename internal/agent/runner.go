@@ -473,7 +473,10 @@ func (r *Runner) execute(ctx context.Context, w Workload) error {
 	if err == nil && state != "deleted" {
 		container, inspectErr := r.docker.inspect(ctx, w)
 		if inspectErr == nil {
-			report.Resources = &Resources{CPUMillis: container.HostConfig.NanoCPUs / 1_000_000, MemoryMiB: container.HostConfig.Memory / (1024 * 1024)}
+			// 进程可能刚启动就退出，回执与资源证据必须来自同一次有效快照。
+			if err = container.verifyApplied(w); err == nil {
+				report.Resources = &Resources{CPUMillis: container.HostConfig.NanoCPUs / 1_000_000, MemoryMiB: container.HostConfig.Memory / (1024 * 1024)}
+			}
 		} else if state == "stopped" && isStatus(inspectErr, 404) {
 			// 迁移归档后会移除已确认停止的源容器。未确认的升配仍需实际额度证据。
 			if w.ObservedRevision == w.Revision && w.ObservedState == "stopped" {
