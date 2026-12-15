@@ -20,88 +20,138 @@ type workloadMetrics struct {
 }
 
 type cpuBaseline struct {
-	container       string
-	revision, total uint64
-	read            time.Time
+	container, startedAt string
+	revision, total      uint64
+	read                 time.Time
 }
 
 type metricSampler struct {
 	supported atomic.Bool
 	jobs      chan []Workload
 	mu        sync.Mutex
-	pending   []workloadMetrics
+	pending   map[string]pendingMetrics
+	baseline  map[string]cpuBaseline
+	cursor    string
+}
+
+type pendingMetrics struct {
+	value     workloadMetrics
 	collected time.Time
 }
 
-// 同一轮结果只发送一次，主控不可用时不把积压样本当成当前值。
+const (
+	metricsRoundTimeout  = 8 * time.Second
+	metricsSampleTimeout = 2 * time.Second
+)
+
+// 同一读数只上报一次，连接恢复后不能把积压的样本当作当前值。
 func (s *metricSampler) take() []workloadMetrics {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	batch := s.pending
+	pending := s.pending
 	s.pending = nil
-	if !s.supported.Load() || time.Since(s.collected) > 10*time.Second {
+	s.mu.Unlock()
+	if !s.supported.Load() {
 		return nil
+	}
+	now := time.Now()
+	var batch []workloadMetrics
+	for _, sample := range pending {
+		if now.Sub(sample.collected) <= 10*time.Second {
+			batch = append(batch, sample.value)
+		}
 	}
 	return batch
 }
 
 func (r *Runner) sampleMetrics(ctx context.Context) {
-	var previous map[string]cpuBaseline
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case workloads := <-r.metrics.jobs:
-			started := time.Now()
-			round, cancel := context.WithTimeout(ctx, 8*time.Second)
-			batch, next := r.docker.sampleBatch(round, workloads, previous)
+			round, cancel := context.WithTimeout(ctx, metricsRoundTimeout)
+			r.sampleBatch(round, workloads)
 			cancel()
-			previous = next
-			r.metrics.mu.Lock()
-			r.metrics.pending, r.metrics.collected = batch, started
-			r.metrics.mu.Unlock()
 		}
 	}
 }
 
-func (d *Docker) sampleBatch(ctx context.Context, workloads []Workload, previous map[string]cpuBaseline) ([]workloadMetrics, map[string]cpuBaseline) {
+func (r *Runner) sampleBatch(ctx context.Context, workloads []Workload) {
+	s := &r.metrics
+	previous := s.baseline
 	next := make(map[string]cpuBaseline)
-	var batch []workloadMetrics
+	eligible := make([]*Workload, 0, len(workloads))
+	start := 0
+	// 主控按 ID 升序分页。即使上次最后派发的实例已删除，也能从它的后继继续。
+	for i := range workloads {
+		w := &workloads[i]
+		if w.DesiredState != "running" || w.ObservedState != "running" || w.Revision != w.ObservedRevision || !idPattern.MatchString(w.ID) {
+			continue
+		}
+		eligible = append(eligible, w)
+		if w.ID <= s.cursor {
+			start = len(eligible)
+		}
+		if old, ok := previous[w.ID]; ok && old.revision == w.Revision {
+			next[w.ID] = old
+		}
+	}
+	s.mu.Lock()
+	for id := range s.pending {
+		if _, ok := next[id]; !ok {
+			delete(s.pending, id)
+		}
+	}
+	s.mu.Unlock()
+
 	var workers sync.WaitGroup
-	var mu sync.Mutex
-	jobs := make(chan Workload)
-	for range min(8, len(workloads)) {
+	jobs := make(chan *Workload)
+	for range min(8, len(eligible)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for w := range jobs {
-				check, cancel := context.WithTimeout(ctx, 2*time.Second)
-				value, baseline, ok, err := d.sample(check, w, previous[w.ID])
+				check, cancel := context.WithTimeout(ctx, metricsSampleTimeout)
+				value, baseline, ok, err := r.docker.sample(check, *w, previous[w.ID])
 				cancel()
 				if err != nil {
 					slog.Debug("container metrics unavailable", "workloadId", w.ID, "error", err)
-					continue
 				}
-				mu.Lock()
-				next[w.ID] = baseline
+				// 读完即发布，心跳无需等待同轮其他容器。失败后重新建立基准。
+				s.mu.Lock()
+				if err != nil {
+					delete(next, w.ID)
+				} else {
+					next[w.ID] = baseline
+				}
 				if ok {
-					batch = append(batch, value)
+					if s.pending == nil {
+						s.pending = make(map[string]pendingMetrics)
+					}
+					s.pending[w.ID] = pendingMetrics{value: value, collected: time.Now()}
+				} else {
+					delete(s.pending, w.ID)
 				}
-				mu.Unlock()
+				s.mu.Unlock()
 			}
 		}()
 	}
-	for _, w := range workloads {
-		if ctx.Err() != nil {
-			break
-		}
-		if w.DesiredState == "running" && w.ObservedState == "running" && w.Revision == w.ObservedRevision && idPattern.MatchString(w.ID) {
-			jobs <- w
+	// 给最后一批保留单次请求的完整预算，避免固定位置每轮都被总时限截断。
+	dispatch, cancel := context.WithTimeout(ctx, metricsRoundTimeout-metricsSampleTimeout)
+	defer cancel()
+send:
+	for i := 0; i < len(eligible) && dispatch.Err() == nil; i++ {
+		w := eligible[(start+i)%len(eligible)]
+		select {
+		case jobs <- w:
+			s.cursor = w.ID
+		case <-dispatch.Done():
+			break send
 		}
 	}
 	close(jobs)
 	workers.Wait()
-	return batch, next
+	s.baseline = next
 }
 
 func (d *Docker) sample(ctx context.Context, w Workload, prev cpuBaseline) (workloadMetrics, cpuBaseline, bool, error) {
@@ -133,13 +183,13 @@ func (d *Docker) sample(ctx context.Context, w Workload, prev cpuBaseline) (work
 	if err != nil {
 		return value, cpuBaseline{}, false, err
 	}
-	if stats.Read.IsZero() || stats.CPU.Usage.Total == nil || stats.Memory.Usage == nil || stats.Networks == nil {
+	if stats.Read.IsZero() || stats.CPU.Usage.Total == nil || stats.Memory.Usage == nil || len(stats.Networks) == 0 {
 		return value, cpuBaseline{}, false, errors.New("incomplete docker stats")
 	}
-	next := cpuBaseline{container: c.ID, revision: w.Revision, total: *stats.CPU.Usage.Total, read: stats.Read}
+	next := cpuBaseline{container: c.ID, startedAt: c.State.StartedAt, revision: w.Revision, total: *stats.CPU.Usage.Total, read: stats.Read}
 	elapsed := next.read.Sub(prev.read)
 	// 单次读取没有可靠的 precpu_stats。重建、重启或计数回退后先建立新基准。
-	if prev.container != next.container || prev.revision != w.Revision || elapsed <= 0 || elapsed > 30*time.Second || next.total < prev.total {
+	if prev.container != next.container || prev.startedAt != next.startedAt || prev.revision != w.Revision || elapsed <= 0 || elapsed > 30*time.Second || next.total < prev.total {
 		return value, next, false, nil
 	}
 	value.WorkloadID, value.Revision = w.ID, w.Revision

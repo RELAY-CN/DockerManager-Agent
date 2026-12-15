@@ -21,7 +21,8 @@ type Runner struct {
 	http                         *http.Client
 	docker                       *Docker
 	tasks                        map[string]*execution
-	controlLocks                 [256]sync.Mutex
+	controlMu                    sync.Mutex
+	controlLocks                 map[string]chan struct{}
 	metrics                      metricSampler
 }
 
@@ -31,6 +32,38 @@ type execution struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	retryAt  time.Time
+}
+
+// 只记录正在执行的实例。慢拉取不占用其他实例的锁，等待者可随命令过期或修订变化退出。
+func (r *Runner) lockControl(ctx context.Context, id string) (func(), error) {
+	for {
+		r.controlMu.Lock()
+		if err := ctx.Err(); err != nil {
+			r.controlMu.Unlock()
+			return nil, err
+		}
+		if done := r.controlLocks[id]; done != nil {
+			r.controlMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-done:
+				continue
+			}
+		}
+		if r.controlLocks == nil {
+			r.controlLocks = make(map[string]chan struct{})
+		}
+		done := make(chan struct{})
+		r.controlLocks[id] = done
+		r.controlMu.Unlock()
+		return func() {
+			r.controlMu.Lock()
+			delete(r.controlLocks, id)
+			close(done)
+			r.controlMu.Unlock()
+		}, nil
+	}
 }
 
 type controlCommand struct {
@@ -264,12 +297,15 @@ func (r *Runner) executeCommand(ctx context.Context, command controlCommand) ([]
 	if !idPattern.MatchString(command.WorkloadID) || command.Revision == 0 || !command.ExpiresAt.After(time.Now()) {
 		return nil, errors.New("invalid or expired control command")
 	}
-	unlock := r.lockControl(command.WorkloadID)
-	defer unlock()
 	operationCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	operationCtx, deadlineCancel := context.WithDeadline(operationCtx, command.ExpiresAt)
 	defer deadlineCancel()
+	unlock, err := r.lockControl(operationCtx, command.WorkloadID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := r.checkEngine(operationCtx); err != nil {
 		return nil, err
 	}
@@ -414,7 +450,10 @@ func (r *Runner) stopExecutions() {
 
 func (r *Runner) execute(ctx context.Context, w Workload) error {
 	// 与迁移和文件操作共享锁，不能把仍在执行的变更误判为重启遗留。
-	unlock := r.lockControl(w.ID)
+	unlock, err := r.lockControl(ctx, w.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	current := func() error {
 		var latest Workload

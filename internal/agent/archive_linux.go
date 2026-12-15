@@ -28,21 +28,15 @@ func volumeRoot(name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-// 归档只包含普通文件和目录，不复制链接、设备、套接字或容器外挂载。
-func exportVolume(ctx context.Context, rootPath, destination string) error {
+// 导出和保留卷核验共用同一字节序列，只包含普通文件和目录。
+func writeVolume(ctx context.Context, rootPath string, output io.Writer) error {
 	root, err := volumeRoot(rootPath)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	output, err := os.OpenFile(destination, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer output.Close()
 	writer := tar.NewWriter(output)
 	count := 0
-	var total int64
 	var walk func(*os.File, string) error
 	walk = func(file *os.File, name string) error {
 		if err := ctx.Err(); err != nil {
@@ -100,10 +94,6 @@ func exportVolume(ctx context.Context, rootPath, destination string) error {
 			}
 			return nil
 		}
-		total += info.Size()
-		if total > maxArchiveBytes-(int64(count)*1024) {
-			return errors.New("migration archive exceeds 10 GiB")
-		}
 		if _, err = io.CopyN(writer, file, info.Size()); err != nil {
 			return err
 		}
@@ -120,10 +110,7 @@ func exportVolume(ctx context.Context, rootPath, destination string) error {
 	if err = walk(root, "."); err != nil {
 		return err
 	}
-	if err = writer.Close(); err != nil {
-		return err
-	}
-	return output.Sync()
+	return writer.Close()
 }
 
 func importVolume(ctx context.Context, mountpoint, archive string) error {

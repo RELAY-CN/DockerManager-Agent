@@ -17,13 +17,34 @@ import (
 	"time"
 )
 
+func TestMigrationInfoFailureDoesNotCreateVolume(t *testing.T) {
+	w := workloadFixture()
+	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		switch strings.TrimPrefix(req.URL.Path, dockerAPI) {
+		case "/volumes/dm-" + w.ID:
+			json.NewEncoder(out).Encode(map[string]any{"Labels": map[string]string{ownerLabel: w.ID}})
+		case "/info":
+			http.Error(out, "info unavailable", http.StatusNotFound)
+		default:
+			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL)
+			http.Error(out, "unexpected", 500)
+		}
+	}))
+	defer engine.Close()
+	r := Runner{docker: &Docker{client: engine.Client(), base: engine.URL}}
+	err := r.importMigration(t.Context(), migrationTask{ID: strings.Repeat("d", 32), Target: w}, "")
+	if !isStatus(err, http.StatusNotFound) || !strings.Contains(err.Error(), "info unavailable") {
+		t.Fatalf("expected Docker info error, got %v", err)
+	}
+}
+
 func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 	ctx := context.Background()
 	source := workloadFixture()
 	target := source
 	target.NodeID = strings.Repeat("c", 32)
 	m := migrationTask{ID: strings.Repeat("d", 32), State: "IMPORTING", SourceNodeID: source.NodeID, TargetNodeID: target.NodeID, Source: source, Target: target}
-	dataDir, root, state := t.TempDir(), t.TempDir(), t.TempDir()
+	dataDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dataDir, "world"), []byte("saved game"), 0640); err != nil {
 		t.Fatal(err)
 	}
@@ -40,24 +61,6 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mountpoint := filepath.Join(root, "volumes", "dm-"+target.ID, "_data")
-	if err = os.MkdirAll(mountpoint, 0755); err != nil {
-		t.Fatal(err)
-	}
-	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
-		switch strings.TrimPrefix(req.URL.Path, dockerAPI) {
-		case "/info":
-			json.NewEncoder(out).Encode(map[string]any{"ID": "engine", "DockerRootDir": root})
-		case "/volumes/dm-" + target.ID:
-			json.NewEncoder(out).Encode(map[string]any{"Name": "dm-" + target.ID, "Driver": "local", "Scope": "local", "Mountpoint": mountpoint, "Labels": map[string]string{ownerLabel: target.ID, migrationLabel: m.ID}})
-		case "/containers/dm-" + target.ID + "/json":
-			json.NewEncoder(out).Encode(map[string]any{"Id": "container", "Config": map[string]any{"Labels": labelsFor(target)}, "HostConfig": map[string]int64{"Memory": 128 << 20, "MemorySwap": 128 << 20, "NanoCpus": 500_000_000}, "State": map[string]bool{"Running": false}})
-		default:
-			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL)
-			http.Error(out, "unexpected", 500)
-		}
-	}))
-	defer engine.Close()
 	var completed atomic.Int32
 	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
@@ -75,8 +78,74 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 		}
 	}))
 	defer manager.Close()
-	for _, step := range []string{"first", "replay", "rebuilt", "conflict"} {
+	for _, step := range []string{"return-empty", "first", "replay", "rebuilt", "return-original", "return-previous", "foreign", "conflict", "return-conflict", "verify-error", "missing-after-pull", "replaced-after-pull"} {
 		t.Run(step, func(t *testing.T) {
+			root, state := t.TempDir(), t.TempDir()
+			mountpoint := filepath.Join(root, "volumes", "dm-"+target.ID, "_data")
+			if err := os.MkdirAll(mountpoint, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if step != "return-empty" && step != "first" {
+				if err := importVolume(ctx, mountpoint, archive); err != nil {
+					t.Fatal(err)
+				}
+			}
+			labels := map[string]string{ownerLabel: target.ID, migrationLabel: m.ID}
+			switch step {
+			case "return-empty", "return-original", "return-conflict", "verify-error":
+				delete(labels, migrationLabel)
+			case "return-previous":
+				labels[migrationLabel] = strings.Repeat("e", 32)
+			case "foreign":
+				labels[ownerLabel] = strings.Repeat("f", 32)
+			}
+			var volumeReads atomic.Int32
+			var created atomic.Bool
+			needsCreate := step == "first" || strings.HasSuffix(step, "-after-pull")
+			engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				switch strings.TrimPrefix(req.URL.Path, dockerAPI) {
+				case "/info":
+					json.NewEncoder(out).Encode(map[string]any{"ID": "engine", "DockerRootDir": root})
+				case "/volumes/dm-" + target.ID:
+					createdAt := "2026-12-10T00:00:00Z"
+					if volumeReads.Add(1) > 1 {
+						switch step {
+						case "missing-after-pull":
+							http.Error(out, "volume disappeared", 404)
+							return
+						case "replaced-after-pull":
+							createdAt = "2026-12-11T00:00:00Z"
+						}
+					}
+					json.NewEncoder(out).Encode(map[string]any{"Name": "dm-" + target.ID, "Driver": "local", "Scope": "local", "Mountpoint": mountpoint, "Labels": labels, "CreatedAt": createdAt})
+				case "/containers/dm-" + target.ID + "/json":
+					if needsCreate && !created.Load() {
+						http.Error(out, "absent", 404)
+						return
+					}
+					json.NewEncoder(out).Encode(map[string]any{"Id": "container", "Config": map[string]any{"Labels": labelsFor(target)}, "HostConfig": map[string]int64{"Memory": 128 << 20, "MemorySwap": 128 << 20, "NanoCpus": 500_000_000}, "State": map[string]bool{"Running": false}})
+				case "/containers/json":
+					fmt.Fprint(out, "[]")
+				case "/images/" + target.Spec.Image + "/json":
+					json.NewEncoder(out).Encode(map[string]any{"RepoDigests": []string{target.Spec.Image}})
+				case "/containers/create":
+					var request struct {
+						HostConfig struct {
+							Mounts []struct{ VolumeOptions struct{ NoCopy bool } }
+						}
+					}
+					if err := json.NewDecoder(req.Body).Decode(&request); err != nil || len(request.HostConfig.Mounts) != 1 || !request.HostConfig.Mounts[0].VolumeOptions.NoCopy {
+						t.Error("image files could overwrite an empty restored volume")
+					}
+					created.Store(true)
+					fmt.Fprint(out, "{}")
+				default:
+					t.Errorf("unexpected Docker request %s %s", req.Method, req.URL)
+					http.Error(out, "unexpected", 500)
+				}
+			}))
+			defer engine.Close()
+			before := completed.Load()
 			if step == "rebuilt" {
 				if err := os.Rename(mountpoint, mountpoint+".retained"); err != nil {
 					t.Fatal(err)
@@ -85,8 +154,13 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if step == "conflict" {
+			if step == "conflict" || step == "return-conflict" || step == "verify-error" {
 				if err := os.WriteFile(filepath.Join(mountpoint, "world"), []byte("other game"), 0640); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "verify-error" {
+				if err := os.Symlink("world", filepath.Join(mountpoint, "link")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -97,15 +171,47 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 			}
 			r.nodeID, r.engineID = target.NodeID, "engine"
 			err = r.executeMigration(ctx, m)
+			if strings.HasSuffix(step, "-after-pull") {
+				if err == nil || created.Load() || completed.Load() != before || volumeReads.Load() != 2 {
+					t.Fatalf("changed volume accepted after image pull: %v", err)
+				}
+				if step == "missing-after-pull" && !isStatus(err, 404) || step == "replaced-after-pull" && !strings.Contains(err.Error(), "restored volume changed") {
+					t.Fatalf("unexpected volume error: %v", err)
+				}
+				return
+			}
+			if step == "first" {
+				if !created.Load() || volumeReads.Load() != 2 {
+					t.Fatalf("target not created: %v", err)
+				}
+			} else if count := volumeReads.Load(); count != 1 {
+				t.Fatalf("expected one volume snapshot for labels and mountpoint, got %d", count)
+			}
+			if step == "return-empty" {
+				entries, readErr := os.ReadDir(mountpoint)
+				if err == nil || !strings.Contains(err.Error(), "retained data does not match") || readErr != nil || len(entries) != 0 || completed.Load() != before {
+					t.Fatalf("empty retained volume changed or accepted: %v %v %v", entries, readErr, err)
+				}
+				return
+			}
 			content, readErr := os.ReadFile(filepath.Join(mountpoint, "world"))
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if step == "conflict" {
-				if err == nil || string(content) != "other game" || completed.Load() != 3 {
+			if step == "verify-error" {
+				_, statErr := os.Stat(filepath.Join(state, "migration-"+m.ID+".tar.verify"))
+				if err == nil || !strings.Contains(err.Error(), "verify target volume") || !os.IsNotExist(statErr) || string(content) != "other game" || completed.Load() != before {
+					t.Fatalf("verification did not fail cleanly: %v, temporary archive: %v", err, statErr)
+				}
+			} else if step == "foreign" {
+				if err == nil || string(content) != "saved game" || completed.Load() != before {
+					t.Fatalf("foreign volume accepted or changed: %s %v", content, err)
+				}
+			} else if step == "conflict" || step == "return-conflict" {
+				if err == nil || !strings.Contains(err.Error(), "retained data does not match") || string(content) != "other game" || completed.Load() != before {
 					t.Fatalf("conflict overwritten or completed: %s %v %d", content, err, completed.Load())
 				}
-			} else if err != nil || string(content) != "saved game" {
+			} else if err != nil || string(content) != "saved game" || completed.Load() != before+1 {
 				t.Fatalf("restore failed: %s %v", content, err)
 			}
 		})

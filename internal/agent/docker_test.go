@@ -56,6 +56,7 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 					Privileged   bool
 					Binds        []string
 					CapDrop      []string
+					Mounts       []struct{ VolumeOptions *struct{ NoCopy bool } }
 					PortBindings map[string][]map[string]string
 				}
 			}
@@ -63,6 +64,9 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 				t.Error(err)
 			}
 			labels = body.Labels
+			if len(body.HostConfig.Mounts) != 1 || body.HostConfig.Mounts[0].VolumeOptions != nil {
+				t.Error("ordinary creation must retain image volume initialization")
+			}
 			if body.HostConfig.Memory != 128*1024*1024 || body.HostConfig.NanoCPUs != 500_000_000 || body.HostConfig.Privileged || len(body.HostConfig.Binds) != 0 || len(body.HostConfig.CapDrop) != 1 || body.HostConfig.PortBindings["25565/udp"][0]["HostPort"] != "25000" {
 				t.Error("unsafe or incorrect Docker create configuration")
 			}

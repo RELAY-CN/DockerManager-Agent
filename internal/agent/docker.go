@@ -175,9 +175,12 @@ func (d *Docker) resourceReady(ctx context.Context) error {
 }
 
 type inspection struct {
-	ID         string                             `json:"Id"`
-	Config     struct{ Labels map[string]string } `json:"Config"`
-	State      struct{ Running bool }             `json:"State"`
+	ID     string                             `json:"Id"`
+	Config struct{ Labels map[string]string } `json:"Config"`
+	State  struct {
+		Running   bool
+		StartedAt string
+	} `json:"State"`
 	HostConfig struct {
 		Memory     int64
 		MemorySwap int64
@@ -228,23 +231,29 @@ func (d *Docker) inspect(ctx context.Context, w Workload) (inspection, error) {
 	return result, nil
 }
 
-func (d *Docker) volume(ctx context.Context, w Workload) error {
+type dockerVolume struct {
+	Name, Driver, Scope, Mountpoint, CreatedAt string
+	Labels, Options                            map[string]string
+}
+
+// 只允许显式提供新卷标签的调用方在查卷返回 404 时创建，随后重新确认实际归属。
+func (d *Docker) volume(ctx context.Context, w Workload, createLabels map[string]string) (dockerVolume, error) {
 	name := "dm-" + w.ID
-	var volume struct{ Labels map[string]string }
+	var volume dockerVolume
 	err := d.json(ctx, "GET", "/volumes/"+name, nil, &volume)
-	if isStatus(err, 404) {
-		if err = d.json(ctx, "POST", "/volumes/create", map[string]any{"Name": name, "Labels": map[string]string{ownerLabel: w.ID}}, nil); err != nil {
-			return err
+	if createLabels != nil && isStatus(err, 404) {
+		if err = d.json(ctx, "POST", "/volumes/create", map[string]any{"Name": name, "Labels": createLabels}, nil); err != nil {
+			return dockerVolume{}, err
 		}
 		err = d.json(ctx, "GET", "/volumes/"+name, nil, &volume)
 	}
 	if err != nil {
-		return err
+		return dockerVolume{}, err
 	}
 	if volume.Labels[ownerLabel] != w.ID {
-		return errors.New("data volume is not owned by this workload")
+		return dockerVolume{}, errors.New("data volume is not owned by this workload")
 	}
-	return nil
+	return volume, nil
 }
 
 func (d *Docker) pull(ctx context.Context, image string) error {
@@ -287,7 +296,7 @@ func (d *Docker) pull(ctx context.Context, image string) error {
 	}
 }
 
-func (d *Docker) create(ctx context.Context, w Workload, current func() error) error {
+func (d *Docker) create(ctx context.Context, w Workload, current func() error, restored *dockerVolume) error {
 	if err := d.pull(ctx, w.Spec.Image); err != nil {
 		return err
 	}
@@ -295,7 +304,18 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error) e
 	if err := current(); err != nil {
 		return err
 	}
-	if err := d.volume(ctx, w); err != nil {
+	mount := map[string]any{"Type": "volume", "Source": "dm-" + w.ID, "Target": w.Spec.DataPath}
+	if restored != nil {
+		// 拉取期间丢失或重建的卷不能替代已校验的卷，空存档也不能被镜像默认文件填充。
+		volume, err := d.localVolume(ctx, w, nil)
+		if err != nil {
+			return err
+		}
+		if volume.Mountpoint != restored.Mountpoint || volume.CreatedAt != restored.CreatedAt || volume.Labels[migrationLabel] != restored.Labels[migrationLabel] {
+			return errors.New("restored volume changed during image pull")
+		}
+		mount["VolumeOptions"] = map[string]bool{"NoCopy": true}
+	} else if _, err := d.volume(ctx, w, map[string]string{ownerLabel: w.ID}); err != nil {
 		return err
 	}
 	env := []string{}
@@ -316,7 +336,7 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error) e
 		"HostConfig": map[string]any{
 			"Memory": resources.MemoryMiB * 1024 * 1024, "MemorySwap": resources.MemoryMiB * 1024 * 1024, "NanoCpus": resources.CPUMillis * 1_000_000, "PidsLimit": 512,
 			"CapDrop": []string{"ALL"}, "SecurityOpt": []string{"no-new-privileges:true"}, "RestartPolicy": map[string]string{"Name": "unless-stopped"},
-			"PortBindings": bindings, "Mounts": []map[string]any{{"Type": "volume", "Source": "dm-" + w.ID, "Target": w.Spec.DataPath}},
+			"PortBindings": bindings, "Mounts": []map[string]any{mount},
 			"LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "10m", "max-file": "3"}},
 		},
 	}
@@ -390,7 +410,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 		if err = d.resourceReady(ctx); err != nil {
 			return "", err
 		}
-		if err = d.create(ctx, w, current); err != nil {
+		if err = d.create(ctx, w, current, nil); err != nil {
 			return "", err
 		}
 		container, err = d.inspect(ctx, w)

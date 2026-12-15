@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +15,10 @@ import (
 
 func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *testing.T) {
 	first := workloadFixture()
+	// 这两个合法 ID 的 SHA-256 首字节相同，旧条带锁会把不同实例串行化。
+	first.ID = fmt.Sprintf("%032x", 4)
 	second := first
-	second.ID = strings.Repeat("c", 32)
+	second.ID = fmt.Sprintf("%032x", 10)
 	second.DesiredState = "deleted"
 	var cancelled atomic.Bool
 	var creates atomic.Int32
@@ -45,7 +48,13 @@ func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *test
 		}
 		switch req.URL.Path {
 		case "/api/v1/agent/workloads":
-			json.NewEncoder(out).Encode(map[string]any{"items": []Workload{latest, second}})
+			items := []Workload{latest}
+			select {
+			case <-pulling:
+				items = append(items, second)
+			default:
+			}
+			json.NewEncoder(out).Encode(map[string]any{"items": items})
 		case "/api/v1/agent/workloads/" + first.ID:
 			json.NewEncoder(out).Encode(latest)
 		case "/api/v1/agent/workloads/" + second.ID:
@@ -74,6 +83,9 @@ func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("pull not started")
 	}
+	if err = r.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-deleted:
 	case <-time.After(2 * time.Second):
@@ -98,6 +110,30 @@ func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *test
 	}
 	if creates.Load() != 0 {
 		t.Fatal("cancelled revision created a container")
+	}
+}
+
+func TestCommandExpiresWaitingForSameWorkload(t *testing.T) {
+	r := &Runner{}
+	w := workloadFixture()
+	unlock, err := r.lockControl(t.Context(), w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	command := controlCommand{WorkloadID: w.ID, Revision: w.Revision, ExpiresAt: time.Now().Add(100 * time.Millisecond)}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.executeCommand(t.Context(), command)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected command deadline, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired command still waiting for workload lock")
 	}
 }
 

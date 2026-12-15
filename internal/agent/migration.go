@@ -18,14 +18,6 @@ const maxArchiveBytes int64 = 10 << 30
 const archiveChunkBytes = 256 << 10
 const migrationLabel = "io.relay-cn.dockermanager.migration"
 
-// 固定条带锁约束内存，导出/恢复与同实例文件命令互斥；网络传输不占锁。
-func (r *Runner) lockControl(id string) func() {
-	key := sha256.Sum256([]byte(id))
-	lock := &r.controlLocks[key[0]]
-	lock.Lock()
-	return lock.Unlock
-}
-
 type migrationTask struct {
 	ID           string   `json:"id"`
 	State        string   `json:"state"`
@@ -221,7 +213,10 @@ func archiveDigest(name string) (int64, string, error) {
 }
 
 func (r *Runner) exportMigration(ctx context.Context, m migrationTask, archive string) error {
-	unlock := r.lockControl(m.Source.ID)
+	unlock, err := r.lockControl(ctx, m.Source.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	w := m.Source
 	container, err := r.docker.inspect(ctx, w)
@@ -231,14 +226,14 @@ func (r *Runner) exportMigration(ctx context.Context, m migrationTask, archive s
 	if err == nil && container.State.Running {
 		return errors.New("source container is still running")
 	}
-	mountpoint, err := r.docker.volumePath(ctx, w)
+	volume, err := r.docker.localVolume(ctx, w, nil)
 	if err != nil {
 		return err
 	}
 	// 先完成本地归档，再删除源容器；响应丢失重试时复用同一归档，绝不重新读取活动数据。
 	if _, err = os.Stat(archive); errors.Is(err, os.ErrNotExist) {
 		partial := archive + ".part"
-		if err = exportVolume(ctx, mountpoint, partial); err != nil {
+		if err = exportVolume(ctx, volume.Mountpoint, partial); err != nil {
 			return err
 		}
 		if err = os.Rename(partial, archive); err != nil {
@@ -259,27 +254,17 @@ func (r *Runner) exportMigration(ctx context.Context, m migrationTask, archive s
 }
 
 func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive string) error {
-	unlock := r.lockControl(m.Target.ID)
+	unlock, err := r.lockControl(ctx, m.Target.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	w := m.Target
-	var volume struct{ Labels map[string]string }
-	err := r.docker.json(ctx, "GET", "/volumes/dm-"+w.ID, nil, &volume)
-	if isStatus(err, 404) {
-		err = r.docker.json(ctx, "POST", "/volumes/create", map[string]any{"Name": "dm-" + w.ID, "Labels": map[string]string{ownerLabel: w.ID, migrationLabel: m.ID}}, nil)
-		if err == nil {
-			err = r.docker.json(ctx, "GET", "/volumes/dm-"+w.ID, nil, &volume)
-		}
-	}
+	volume, err := r.docker.localVolume(ctx, w, map[string]string{ownerLabel: w.ID, migrationLabel: m.ID})
 	if err != nil {
 		return err
 	}
-	if volume.Labels[ownerLabel] != w.ID || volume.Labels[migrationLabel] != m.ID {
-		return errors.New("target volume already exists; refusing to overwrite retained data")
-	}
-	mountpoint, err := r.docker.volumePath(ctx, w)
-	if err != nil {
-		return err
-	}
+	mountpoint := volume.Mountpoint
 	container, err := r.docker.inspect(ctx, w)
 	if err != nil && !isStatus(err, 404) {
 		return err
@@ -287,21 +272,23 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 	if err == nil && container.State.Running {
 		return errors.New("target unexpectedly running before cutover")
 	}
-	if err = importVolume(ctx, mountpoint, archive); err != nil {
-		if !errors.Is(err, errTargetVolumeNotEmpty) {
+	// 仅本次迁移创建的空卷允许写入。回迁到保留卷时只读核对，空卷也不能被覆盖。
+	retained := volume.Labels[migrationLabel] != m.ID
+	if !retained {
+		err = importVolume(ctx, mountpoint, archive)
+		if err != nil && !errors.Is(err, errTargetVolumeNotEmpty) {
 			return err
 		}
+	}
+	if retained || errors.Is(err, errTargetVolumeNotEmpty) {
 		// 卷内容才是恢复事实；独立标记无法证明卷未被重建，重试核对实际摘要。
-		verification := archive + ".verify"
-		if verifyErr := exportVolume(ctx, mountpoint, verification); verifyErr != nil {
-			return err
+		var size archiveCounter
+		hash := sha256.New()
+		if verifyErr := writeVolume(ctx, mountpoint, io.MultiWriter(&size, hash)); verifyErr != nil {
+			return fmt.Errorf("verify target volume: %w", verifyErr)
 		}
-		size, checksum, verifyErr := archiveDigest(verification)
-		if removeErr := os.Remove(verification); removeErr != nil {
-			return removeErr
-		}
-		if verifyErr != nil || size != m.ArchiveSize || checksum != m.SHA256 {
-			return err
+		if int64(size) != m.ArchiveSize || hex.EncodeToString(hash.Sum(nil)) != m.SHA256 {
+			return errors.New("retained data does not match migration archive; refusing to overwrite target volume")
 		}
 		// 上次交换可能在父目录同步前中断；摘要一致后仍必须确认目录落盘。
 		parent, syncErr := os.Open(filepath.Dir(mountpoint))
@@ -331,7 +318,7 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 	}
 	container, err = r.docker.inspect(ctx, w)
 	if isStatus(err, 404) {
-		if err = r.docker.create(ctx, w, current); err != nil {
+		if err = r.docker.create(ctx, w, current, &volume); err != nil {
 			return err
 		}
 		container, err = r.docker.inspect(ctx, w)

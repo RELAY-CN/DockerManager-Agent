@@ -83,31 +83,29 @@ func (d *Docker) Files(ctx context.Context, w Workload, payload []byte) ([]byte,
 	if err := validate(w); err != nil {
 		return nil, err
 	}
-	mountpoint, err := d.volumePath(ctx, w)
+	volume, err := d.localVolume(ctx, w, nil)
 	if err != nil {
 		return nil, err
 	}
-	result, err := volumeFiles(ctx, mountpoint, request)
+	result, err := volumeFiles(ctx, volume.Mountpoint, request)
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(result)
 }
 
-func (d *Docker) volumePath(ctx context.Context, w Workload) (string, error) {
-	var volume struct {
-		Name, Driver, Scope, Mountpoint string
-		Labels, Options                 map[string]string
-	}
-	if err := d.json(ctx, "GET", "/volumes/dm-"+w.ID, nil, &volume); err != nil {
-		return "", err
+// 归属、迁移标签和挂载点必须来自同一次检查，避免误用另一份同名卷的写入权限。
+func (d *Docker) localVolume(ctx context.Context, w Workload, createLabels map[string]string) (dockerVolume, error) {
+	volume, err := d.volume(ctx, w, createLabels)
+	if err != nil {
+		return dockerVolume{}, err
 	}
 	var info struct{ DockerRootDir string }
 	if err := d.json(ctx, "GET", "/info", nil, &info); err != nil {
-		return "", err
+		return dockerVolume{}, err
 	}
-	if volume.Name != "dm-"+w.ID || volume.Labels[ownerLabel] != w.ID || volume.Driver != "local" || volume.Scope != "local" || len(volume.Options) != 0 || !strings.HasPrefix(info.DockerRootDir, "/") || volume.Mountpoint != path.Join(info.DockerRootDir, "volumes", volume.Name, "_data") {
-		return "", errors.New("file access requires an owned default local Docker volume")
+	if volume.Name != "dm-"+w.ID || volume.Driver != "local" || volume.Scope != "local" || len(volume.Options) != 0 || !strings.HasPrefix(info.DockerRootDir, "/") || volume.Mountpoint != path.Join(info.DockerRootDir, "volumes", volume.Name, "_data") {
+		return dockerVolume{}, errors.New("file access requires an owned default local Docker volume")
 	}
-	return volume.Mountpoint, nil
+	return volume, nil
 }

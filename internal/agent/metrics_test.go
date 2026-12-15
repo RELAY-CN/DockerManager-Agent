@@ -19,7 +19,7 @@ func TestMetricsUseConfirmedContainerAndConsecutiveCounters(t *testing.T) {
 	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		switch strings.TrimPrefix(req.URL.Path, dockerAPI) {
 		case "/containers/dm-" + w.ID + "/json":
-			json.NewEncoder(out).Encode(map[string]any{"Id": "verified", "Config": map[string]any{"Labels": labelsFor(w)}, "State": map[string]bool{"Running": true}})
+			json.NewEncoder(out).Encode(map[string]any{"Id": "verified", "Config": map[string]any{"Labels": labelsFor(w)}, "State": map[string]any{"Running": true, "StartedAt": "2026-12-12T00:00:00Z"}})
 		case "/containers/verified/stats":
 			if req.URL.Query().Get("stream") != "false" || req.URL.Query().Get("one-shot") != "true" {
 				t.Error("expected one-shot stats")
@@ -49,6 +49,8 @@ func TestMetricsUseConfirmedContainerAndConsecutiveCounters(t *testing.T) {
 	}
 	for _, change := range []func(*cpuBaseline){
 		func(p *cpuBaseline) { p.revision++ }, func(p *cpuBaseline) { p.container = "old" }, func(p *cpuBaseline) { p.total = 10000000000 },
+		func(p *cpuBaseline) { p.read = p.read.Add(-31 * time.Second) },
+		func(p *cpuBaseline) { p.startedAt = "2026-12-11T23:59:59Z" },
 	} {
 		stale := prev
 		change(&stale)
@@ -60,18 +62,21 @@ func TestMetricsUseConfirmedContainerAndConsecutiveCounters(t *testing.T) {
 
 func TestMetricsRejectMissingNetworkCounters(t *testing.T) {
 	w := workloadFixture()
+	var networks string
 	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if strings.HasSuffix(req.URL.Path, "/json") {
 			json.NewEncoder(out).Encode(map[string]any{"Id": "verified", "Config": map[string]any{"Labels": labelsFor(w)}, "State": map[string]bool{"Running": true}})
 			return
 		}
-		fmt.Fprint(out, `{"read":"2026-12-12T00:00:01Z","cpu_stats":{"cpu_usage":{"total_usage":123}},"memory_stats":{"usage":4096},"networks":{"eth0":{"rx_bytes":0}}}`)
+		fmt.Fprintf(out, `{"read":"2026-12-12T00:00:01Z","cpu_stats":{"cpu_usage":{"total_usage":123}},"memory_stats":{"usage":4096},"networks":%s}`, networks)
 	}))
 	defer engine.Close()
 	d := &Docker{client: engine.Client(), base: engine.URL}
 	prev := cpuBaseline{container: "verified", revision: w.Revision, read: time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)}
-	if _, _, ok, err := d.sample(context.Background(), w, prev); err == nil || ok {
-		t.Fatalf("incomplete network metrics accepted: %v, %v", ok, err)
+	for _, networks = range []string{`{"eth0":{"rx_bytes":0}}`, `{}`, `null`} {
+		if _, _, ok, err := d.sample(context.Background(), w, prev); err == nil || ok {
+			t.Fatalf("incomplete network metrics %s accepted: %v, %v", networks, ok, err)
+		}
 	}
 }
 
@@ -108,13 +113,96 @@ func TestMetricsNegotiationSurvivesManagerDowngrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/register", "/heartbeat", "/heartbeat", "/heartbeat"} {
-		r.metrics.pending = []workloadMetrics{{WorkloadID: w.ID, Revision: 1}}
-		r.metrics.collected = time.Now()
+		r.metrics.pending = map[string]pendingMetrics{w.ID: {
+			value: workloadMetrics{WorkloadID: w.ID, Revision: 1}, collected: time.Now(),
+		}}
 		if err := r.heartbeat(context.Background(), path); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if calls.Load() != 5 {
 		t.Fatalf("heartbeat retry count %d", calls.Load())
+	}
+}
+
+func TestMetricsResumeAfterInterruptedBatch(t *testing.T) {
+	workloads := make([]Workload, 40)
+	for i := range workloads {
+		workloads[i] = workloadFixture()
+		workloads[i].ID = fmt.Sprintf("%032x", i+1)
+		workloads[i].DesiredState, workloads[i].ObservedState = "running", "running"
+		workloads[i].ObservedRevision = workloads[i].Revision
+	}
+	var round, calls atomic.Int32
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		id := strings.Split(strings.TrimPrefix(req.URL.Path, dockerAPI+"/containers/"), "/")[0]
+		if strings.HasPrefix(id, "dm-") {
+			if round.Load() == 1 {
+				// 阻塞全部执行槽，确保取消发生在第九项派发之前。
+				if calls.Add(1) == 8 {
+					cancel()
+				}
+				<-req.Context().Done()
+				return
+			}
+			w := workloadFixture()
+			w.ID = strings.TrimPrefix(id, "dm-")
+			json.NewEncoder(out).Encode(map[string]any{"Id": w.ID, "Config": map[string]any{"Labels": labelsFor(w)}, "State": map[string]bool{"Running": true}})
+			return
+		}
+		n := round.Load()
+		fmt.Fprintf(out, `{"read":"2026-12-12T00:00:0%dZ","cpu_stats":{"cpu_usage":{"total_usage":%d}},"memory_stats":{"usage":%d},"networks":{"eth0":{"rx_bytes":0,"tx_bytes":0}}}`, n, n, n)
+	}))
+	defer engine.Close()
+	r := Runner{docker: &Docker{client: engine.Client(), base: engine.URL}}
+	r.metrics.supported.Store(true)
+	r.sampleBatch(t.Context(), workloads)
+	round.Store(1)
+	r.sampleBatch(ctx, workloads)
+	if calls.Load() != 8 || r.metrics.cursor != workloads[7].ID {
+		t.Fatalf("expected eight dispatched before cancellation, got %d, cursor %s", calls.Load(), r.metrics.cursor)
+	}
+	round.Store(2)
+	r.sampleBatch(t.Context(), workloads)
+	got := r.metrics.take()
+	if len(got) != 32 || r.metrics.cursor != workloads[7].ID {
+		t.Fatalf("expected 32 skipped baselines to survive rotation, got %d, cursor %s", len(got), r.metrics.cursor)
+	}
+	for _, sample := range got {
+		if sample.WorkloadID <= workloads[7].ID || sample.MemoryBytes != 2 {
+			t.Fatalf("accepted failed or stale sample: %+v", sample)
+		}
+	}
+	round.Store(3)
+	r.sampleBatch(t.Context(), workloads)
+	round.Store(4)
+	workloads[0].Revision++
+	workloads[1].ObservedState = "stopped"
+	r.sampleBatch(t.Context(), workloads)
+	got = r.metrics.take()
+	if len(got) != 38 || len(r.metrics.baseline) != 38 {
+		t.Fatalf("inactive or stale workloads not pruned: %d samples, %d baselines", len(got), len(r.metrics.baseline))
+	}
+	for _, sample := range got {
+		if sample.WorkloadID <= workloads[1].ID || sample.MemoryBytes != 4 {
+			t.Fatalf("expected latest valid sample: %+v", sample)
+		}
+	}
+}
+
+func TestMetricsExpireAndSendOnlyOnce(t *testing.T) {
+	now := time.Now()
+	sampler := metricSampler{}
+	sampler.supported.Store(true)
+	sampler.pending = map[string]pendingMetrics{
+		"a": {value: workloadMetrics{WorkloadID: "a"}, collected: now.Add(-11 * time.Second)},
+		"b": {value: workloadMetrics{WorkloadID: "b"}, collected: now.Add(-time.Second)},
+		"c": {value: workloadMetrics{WorkloadID: "c"}, collected: now.Add(-2 * time.Second)},
+	}
+	got := sampler.take()
+	if len(got) != 2 || got[0].WorkloadID == "a" || got[1].WorkloadID == "a" || len(sampler.take()) != 0 {
+		t.Fatalf("pending samples expired or repeated: %+v", got)
 	}
 }
