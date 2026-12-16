@@ -22,6 +22,8 @@ import (
 const ownerLabel = "io.relay-cn.dockermanager.workload"
 const specLabel = "io.relay-cn.dockermanager.spec"
 const dockerAPI = "/v1.45"
+const maxOpenFiles = 65_536
+const startupWindow = 2 * time.Second
 
 // Docker 仅通过本机 Unix socket 操作 Engine，持久记录结果不明的容器变更。
 type Docker struct {
@@ -175,12 +177,15 @@ func (d *Docker) resourceReady(ctx context.Context) error {
 }
 
 type inspection struct {
-	ID     string                             `json:"Id"`
-	Config struct{ Labels map[string]string } `json:"Config"`
-	State  struct {
+	ID           string `json:"Id"`
+	RestartCount int
+	Config       struct{ Labels map[string]string } `json:"Config"`
+	State        struct {
 		Running    bool
 		Paused     bool
 		Restarting bool
+		ExitCode   int
+		OOMKilled  bool
 		StartedAt  string
 	} `json:"State"`
 	HostConfig struct {
@@ -259,6 +264,9 @@ func (d *Docker) volume(ctx context.Context, w Workload, createLabels map[string
 }
 
 func (d *Docker) pull(ctx context.Context, image string) error {
+	if err := requirePinnedImage(image); err != nil {
+		return err
+	}
 	// 镜像固定为内容摘要；已验证的本地缓存无需再次访问仓库，避免重启依赖外网。
 	var cached struct{ RepoDigests []string }
 	err := d.json(ctx, "GET", "/images/"+url.PathEscape(image)+"/json", nil, &cached)
@@ -339,7 +347,11 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error, r
 			"Memory": resources.MemoryMiB * 1024 * 1024, "MemorySwap": resources.MemoryMiB * 1024 * 1024, "NanoCpus": resources.CPUMillis * 1_000_000, "PidsLimit": 512,
 			"CapDrop": []string{"ALL"}, "SecurityOpt": []string{"no-new-privileges:true"}, "RestartPolicy": map[string]string{"Name": "unless-stopped"},
 			"PortBindings": bindings, "Mounts": []map[string]any{mount},
-			"LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "10m", "max-file": "3"}},
+			"Ulimits": []map[string]any{{"Name": "nofile", "Soft": maxOpenFiles, "Hard": maxOpenFiles}},
+			// 日志积压时允许 Docker 丢弃新消息，避免慢盘反压游戏进程。
+			"LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{
+				"max-size": "10m", "max-file": "3", "mode": "non-blocking", "max-buffer-size": "1m",
+			}},
 		},
 	}
 	var result struct{ Warnings []string }
@@ -507,7 +519,14 @@ func (c inspection) gameRunning() bool {
 }
 
 func (container inspection) verifyApplied(w Workload) error {
-	if (w.DesiredState == "running" && !container.gameRunning()) || (w.DesiredState == "stopped" && container.State.Running) {
+	if w.DesiredState == "running" && !container.gameRunning() {
+		if container.State.Paused {
+			return errors.New("container is paused")
+		}
+		return fmt.Errorf("container not running: restarting=%t exitCode=%d oomKilled=%t restartCount=%d",
+			container.State.Restarting, container.State.ExitCode, container.State.OOMKilled, container.RestartCount)
+	}
+	if w.DesiredState == "stopped" && container.State.Running {
 		return errors.New("container has not reached the requested power state")
 	}
 	if !container.matchesResources(w.resources()) {
@@ -528,6 +547,36 @@ func (container inspection) verifyApplied(w Workload) error {
 		}
 	}
 	return nil
+}
+
+// 刚启动的进程可能立即退出。只为新进程补足观察时间，重启后不能沿用旧进程的运行时长。
+func (d *Docker) reportResources(ctx context.Context, w Workload, c inspection) (*Resources, error) {
+	if err := c.verifyApplied(w); err != nil {
+		return nil, err
+	}
+	if w.DesiredState == "running" {
+		started, err := time.Parse(time.RFC3339Nano, c.State.StartedAt)
+		if err != nil || started.IsZero() || started.After(time.Now()) {
+			return nil, errors.New("invalid container start time")
+		}
+		if remaining := time.Until(started.Add(startupWindow)); remaining > 0 {
+			if !wait(ctx, remaining) {
+				return nil, ctx.Err()
+			}
+			next, err := d.inspect(ctx, w)
+			if err != nil {
+				return nil, err
+			}
+			if err = next.verifyApplied(w); err != nil {
+				return nil, err
+			}
+			if next.ID != c.ID || next.State.StartedAt != c.State.StartedAt {
+				return nil, errors.New("container process changed during startup")
+			}
+			c = next
+		}
+	}
+	return &Resources{CPUMillis: c.HostConfig.NanoCPUs / 1_000_000, MemoryMiB: c.HostConfig.Memory / (1024 * 1024)}, nil
 }
 
 func (c inspection) matchesResources(r Resources) bool {

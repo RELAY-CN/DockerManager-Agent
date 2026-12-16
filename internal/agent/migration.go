@@ -77,6 +77,13 @@ func (r *Runner) executeMigration(ctx context.Context, m migrationTask) error {
 	if m.Source.ID != m.Target.ID || m.Source.NodeID != m.SourceNodeID || m.Target.NodeID != m.TargetNodeID {
 		return errors.New("migration identity mismatch")
 	}
+	// 导出会移除源容器，导入会写入新卷，任一端都必须先确认目标沿用原镜像。
+	if m.Source.Spec.Image != m.Target.Spec.Image {
+		return errors.New("migration image mismatch")
+	}
+	if err := requirePinnedImage(m.Target.Spec.Image); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(r.docker.stateDir, 0700); err != nil {
 		return err
 	}

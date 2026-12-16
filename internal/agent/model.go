@@ -67,8 +67,17 @@ type Report struct {
 
 var idPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,511}$`)
+var pinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/:-]{0,400}@sha256:[a-f0-9]{64}$`)
 var envPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var pathPattern = regexp.MustCompile(`^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$`)
+
+// 仅新建和迁移要求与主控一致的固定摘要，已有容器按原规格核对归属并保留电源控制。
+func requirePinnedImage(image string) error {
+	if !pinnedImage.MatchString(image) {
+		return errors.New("container creation requires an image pinned by SHA-256 digest")
+	}
+	return nil
+}
 
 func validate(w Workload) error {
 	s := w.Spec

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,6 +189,7 @@ func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
 				if err := json.NewDecoder(rec.Body).Decode(&c); err != nil {
 					t.Error(err)
 				}
+				c.State.StartedAt = time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
 				switch mode {
 				case "resources":
 					c.HostConfig.MemorySwap = 0
@@ -218,6 +220,108 @@ func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
 			r.nodeID, r.engineID = w.NodeID, "stable"
 			if err := r.execute(t.Context(), w); err == nil || reports.Load() != 1 || reads.Load() != 3 {
 				t.Fatalf("expected one error report after drift: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunningReportRequiresStableProcess(t *testing.T) {
+	for _, mode := range []string{"stable", "already-running", "changed-start", "recreated", "missing-start", "zero-start", "future-start", "crashed", "resources", "ports", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := workloadFixture()
+			success := mode == "stable" || mode == "already-running"
+			var reads, reports atomic.Int32
+			// 在取证时开始计时，避免慢机上搭建测试服务耗尽观察期。
+			started := sync.OnceValue(time.Now)
+			engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if strings.HasSuffix(req.URL.Path, "/info") {
+					fmt.Fprint(out, `{"ID":"stable"}`)
+					return
+				}
+				if req.Method != "GET" || !strings.HasSuffix(req.URL.Path, "/containers/dm-"+w.ID+"/json") {
+					t.Errorf("unexpected Docker request: %s", req.URL)
+					http.Error(out, "unexpected", 500)
+					return
+				}
+				f := fakeEngine{exists: true, running: true, labels: labelsFor(w)}
+				n := reads.Add(1)
+				if n < 3 {
+					f.handler(t)(out, req)
+					return
+				}
+				rec := httptest.NewRecorder()
+				f.handler(t)(rec, req)
+				var c inspection
+				if err := json.NewDecoder(rec.Body).Decode(&c); err != nil {
+					t.Error(err)
+					return
+				}
+				c.State.StartedAt = started().UTC().Format(time.RFC3339Nano)
+				switch mode {
+				case "already-running":
+					c.State.StartedAt = started().Add(-time.Minute).Format(time.RFC3339Nano)
+				case "missing-start":
+					c.State.StartedAt = ""
+				case "zero-start":
+					c.State.StartedAt = "0001-01-01T00:00:00Z"
+				case "future-start":
+					c.State.StartedAt = started().Add(time.Hour).Format(time.RFC3339Nano)
+				case "cancelled":
+					time.AfterFunc(100*time.Millisecond, cancel)
+				}
+				if n > 3 {
+					switch mode {
+					case "changed-start":
+						c.State.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
+					case "recreated":
+						c.ID = "replacement"
+					case "crashed":
+						c.State.Restarting, c.State.ExitCode, c.State.OOMKilled, c.RestartCount = true, 137, true, 3
+					case "resources":
+						c.HostConfig.MemorySwap = 0
+					case "ports":
+						c.NetworkSettings.Ports = nil
+					}
+				}
+				json.NewEncoder(out).Encode(c)
+			}))
+			defer engine.Close()
+			manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if req.Method == "POST" {
+					reports.Add(1)
+					var report Report
+					if err := json.NewDecoder(req.Body).Decode(&report); err != nil {
+						t.Error(err)
+					}
+					if success {
+						if report.State != "running" || report.Resources == nil || *report.Resources != w.resources() || time.Since(started()) < 2*time.Second && mode == "stable" {
+							t.Errorf("stable process was not confirmed: %+v", report)
+						}
+					} else if report.State != "error" || report.Error == "" || report.Resources != nil {
+						t.Errorf("confirmed unstable process: %+v", report)
+					}
+					if mode == "crashed" && (!strings.Contains(report.Error, "exitCode=137") || !strings.Contains(report.Error, "oomKilled=true") || !strings.Contains(report.Error, "restartCount=3")) {
+						t.Errorf("missing crash details: %+v", report)
+					}
+				}
+				json.NewEncoder(out).Encode(w)
+			}))
+			defer manager.Close()
+			r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.nodeID, r.engineID = w.NodeID, "stable"
+			err = r.execute(ctx, w)
+			if mode == "cancelled" {
+				if !errors.Is(err, context.Canceled) || reports.Load() != 0 {
+					t.Fatal("cancelled revision reported", err, reports.Load())
+				}
+			} else if reports.Load() != 1 || (err == nil) != success || mode == "stable" && reads.Load() != 4 || mode == "already-running" && reads.Load() != 3 {
+				t.Fatalf("unexpected confirmation: %d reports, %d inspections, %v", reports.Load(), reads.Load(), err)
 			}
 		})
 	}
