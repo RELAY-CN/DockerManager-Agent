@@ -78,17 +78,21 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 		}
 	}))
 	defer manager.Close()
-	for _, step := range []string{"return-empty", "first", "replay", "rebuilt", "return-original", "return-previous", "foreign", "conflict", "return-conflict", "verify-error", "missing-after-pull", "replaced-after-pull"} {
+	for _, step := range []string{
+		"return-empty", "first", "replay", "rebuilt", "return-original", "return-previous",
+		"foreign", "conflict", "return-conflict", "verify-error",
+		"missing-after-pull", "replaced-after-pull", "directory-after-pull", "first-directory-after-pull",
+		"first-directory-before-restore", "first-directory-after-restore", "first-label-after-restore", "first-directory-after-create",
+	} {
 		t.Run(step, func(t *testing.T) {
 			root, state := t.TempDir(), t.TempDir()
 			mountpoint := filepath.Join(root, "volumes", "dm-"+target.ID, "_data")
 			if err := os.MkdirAll(mountpoint, 0755); err != nil {
 				t.Fatal(err)
 			}
-			if step != "return-empty" && step != "first" {
-				if err := importVolume(ctx, mountpoint, archive); err != nil {
-					t.Fatal(err)
-				}
+			first := strings.HasPrefix(step, "first")
+			if step != "return-empty" && !first {
+				restoreTestVolume(t, mountpoint, archive)
 			}
 			labels := map[string]string{ownerLabel: target.ID, migrationLabel: m.ID}
 			switch step {
@@ -101,14 +105,35 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 			}
 			var volumeReads atomic.Int32
 			var created atomic.Bool
-			needsCreate := step == "first" || strings.HasSuffix(step, "-after-pull")
+			needsCreate := first || strings.HasSuffix(step, "-after-pull")
+			var pulling atomic.Bool
+			replaceDirectory := func() {
+				if err := os.Rename(mountpoint, mountpoint+".original"); err != nil {
+					t.Error(err)
+				}
+				if err := os.Mkdir(mountpoint, 0755); err != nil {
+					t.Error(err)
+				}
+			}
 			engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 				switch strings.TrimPrefix(req.URL.Path, dockerAPI) {
 				case "/info":
 					json.NewEncoder(out).Encode(map[string]any{"ID": "engine", "DockerRootDir": root})
 				case "/volumes/dm-" + target.ID:
 					createdAt := "2026-12-10T00:00:00Z"
-					if volumeReads.Add(1) > 1 {
+					read := volumeReads.Add(1)
+					// Docker 20.10 的 local 驱动会在原子交换 _data 后更新 CreatedAt。
+					if first && read > 1 {
+						createdAt = "2026-12-10T00:00:01Z"
+					}
+					if read == 2 && step == "first-label-after-restore" {
+						labels[migrationLabel] = strings.Repeat("e", 32)
+					}
+					if (read == 2 && step == "first-directory-after-restore") || (pulling.Load() && strings.HasSuffix(step, "directory-after-pull")) {
+						// 同名、同标签、同一秒的替换卷也不能冒充刚恢复或核验过的卷。
+						replaceDirectory()
+					}
+					if pulling.Load() {
 						switch step {
 						case "missing-after-pull":
 							http.Error(out, "volume disappeared", 404)
@@ -119,6 +144,9 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 					}
 					json.NewEncoder(out).Encode(map[string]any{"Name": "dm-" + target.ID, "Driver": "local", "Scope": "local", "Mountpoint": mountpoint, "Labels": labels, "CreatedAt": createdAt})
 				case "/containers/dm-" + target.ID + "/json":
+					if step == "first-directory-before-restore" && volumeReads.Load() == 1 {
+						replaceDirectory()
+					}
 					if needsCreate && !created.Load() {
 						http.Error(out, "absent", 404)
 						return
@@ -127,6 +155,7 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 				case "/containers/json":
 					fmt.Fprint(out, "[]")
 				case "/images/" + target.Spec.Image + "/json":
+					pulling.Store(true)
 					json.NewEncoder(out).Encode(map[string]any{"RepoDigests": []string{target.Spec.Image}})
 				case "/containers/create":
 					var request struct {
@@ -138,6 +167,9 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 						t.Error("image files could overwrite an empty restored volume")
 					}
 					created.Store(true)
+					if step == "first-directory-after-create" {
+						replaceDirectory()
+					}
 					fmt.Fprint(out, "{}")
 				default:
 					t.Errorf("unexpected Docker request %s %s", req.Method, req.URL)
@@ -171,18 +203,46 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 			}
 			r.nodeID, r.engineID = target.NodeID, "engine"
 			err = r.executeMigration(ctx, m)
-			if strings.HasSuffix(step, "-after-pull") {
-				if err == nil || created.Load() || completed.Load() != before || volumeReads.Load() != 2 {
-					t.Fatalf("changed volume accepted after image pull: %v", err)
+			if step == "first-directory-before-restore" {
+				if err == nil || !strings.Contains(err.Error(), "volume changed") || created.Load() || pulling.Load() || completed.Load() != before {
+					t.Fatalf("accepted replacement before restore: %v", err)
 				}
-				if step == "missing-after-pull" && !isStatus(err, 404) || step == "replaced-after-pull" && !strings.Contains(err.Error(), "restored volume changed") {
+				for _, dir := range []string{mountpoint, mountpoint + ".original"} {
+					if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 0 {
+						t.Fatalf("changed directory %s: %v %v", dir, entries, readErr)
+					}
+				}
+				return
+			}
+			afterCreate := step == "first-directory-after-create"
+			if strings.HasSuffix(step, "-after-pull") || strings.HasSuffix(step, "-after-restore") || afterCreate {
+				wantPull := strings.HasSuffix(step, "-after-pull") || afterCreate
+				wantReads := int32(2)
+				if first && wantPull {
+					wantReads++
+				}
+				if err == nil || created.Load() != afterCreate || completed.Load() != before || volumeReads.Load() != wantReads || pulling.Load() != wantPull {
+					t.Fatalf("unexpected handling of changed volume: %v, reads=%d, pulled=%t", err, volumeReads.Load(), pulling.Load())
+				}
+				if step == "missing-after-pull" && !isStatus(err, 404) || step != "missing-after-pull" && !strings.Contains(err.Error(), "restored volume changed") {
 					t.Fatalf("unexpected volume error: %v", err)
+				}
+				if strings.Contains(step, "directory-") {
+					content, readErr := os.ReadFile(filepath.Join(mountpoint+".original", "world"))
+					if readErr != nil || string(content) != "saved game" {
+						t.Fatalf("original data lost: %q %v", content, readErr)
+					}
 				}
 				return
 			}
 			if step == "first" {
-				if !created.Load() || volumeReads.Load() != 2 {
+				if !created.Load() || volumeReads.Load() != 3 {
 					t.Fatalf("target not created: %v", err)
+				}
+			} else if step == "rebuilt" {
+				original, readErr := os.ReadFile(filepath.Join(mountpoint+".retained", "world"))
+				if readErr != nil || string(original) != "saved game" || volumeReads.Load() != 2 || created.Load() {
+					t.Fatalf("unexpected rebuilt volume: %q, %v, reads=%d", original, readErr, volumeReads.Load())
 				}
 			} else if count := volumeReads.Load(); count != 1 {
 				t.Fatalf("expected one volume snapshot for labels and mountpoint, got %d", count)

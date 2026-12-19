@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type Runner struct {
 	http                         *http.Client
 	docker                       *Docker
 	tasks                        map[string]*execution
+	taskCursor                   map[bool]string
 	controlMu                    sync.Mutex
 	controlLocks                 map[string]chan struct{}
 	metrics                      metricSampler
@@ -351,6 +353,7 @@ func (r *Runner) reconcile(ctx context.Context) error {
 	}
 	if r.tasks == nil {
 		r.tasks = map[string]*execution{}
+		r.taskCursor = map[bool]string{}
 	}
 	latest := map[string]Workload{}
 	ordered := []Workload{}
@@ -403,7 +406,20 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			active[task.urgent]++
 		}
 	}
-	for _, w := range ordered {
+	for _, urgent := range []bool{true, false} {
+		r.dispatch(ctx, ordered, urgent, active[urgent])
+	}
+	return nil
+}
+
+// 主控按 ID 升序分页。启动与停删独立轮转，避免靠前的重试任务反复占满各自的四个槽位。
+func (r *Runner) dispatch(ctx context.Context, ordered []Workload, urgent bool, active int) {
+	start := sort.Search(len(ordered), func(i int) bool { return ordered[i].ID > r.taskCursor[urgent] })
+	for i := 0; i < len(ordered) && active < 4; i++ {
+		w := ordered[(start+i)%len(ordered)]
+		if isUrgent := w.DesiredState != "running"; isUrgent != urgent {
+			continue
+		}
 		if task := r.tasks[w.ID]; task != nil {
 			select {
 			case <-task.done:
@@ -414,15 +430,11 @@ func (r *Runner) reconcile(ctx context.Context) error {
 				continue // 同一实例在取消完成前不得并行变更。
 			}
 		}
-		urgent := w.DesiredState != "running"
-		// 慢拉取最多占四个槽位；停止、删除始终有独立执行容量。
-		if active[urgent] >= 4 {
-			continue
-		}
 		operation, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		task := &execution{revision: w.Revision, urgent: urgent, cancel: cancel, done: make(chan struct{})}
 		r.tasks[w.ID] = task
-		active[urgent]++
+		r.taskCursor[urgent] = w.ID
+		active++
 		go func() {
 			defer close(task.done)
 			defer cancel()
@@ -436,7 +448,6 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			task.retryAt = time.Now().Add(delay)
 		}()
 	}
-	return nil
 }
 
 func (r *Runner) stopExecutions() {
@@ -471,9 +482,10 @@ func (r *Runner) execute(ctx context.Context, w Workload) error {
 	state, err := r.docker.apply(ctx, w, current)
 	report := Report{Revision: w.Revision, State: state}
 	if err == nil && state != "deleted" {
+		requestedAt := time.Now()
 		container, inspectErr := r.docker.inspect(ctx, w)
 		if inspectErr == nil {
-			report.Resources, err = r.docker.reportResources(ctx, w, container)
+			report.Resources, err = r.docker.reportResources(ctx, w, container, requestedAt)
 		} else if state == "stopped" && isStatus(inspectErr, 404) {
 			// 迁移归档后会移除已确认停止的源容器。未确认的升配仍需实际额度证据。
 			if w.ObservedRevision == w.Revision && w.ObservedState == "stopped" {

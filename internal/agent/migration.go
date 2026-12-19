@@ -260,6 +260,23 @@ func (r *Runner) exportMigration(ctx context.Context, m migrationTask, archive s
 	return nil
 }
 
+// 持有实际解包或校验过的目录，防止同名卷在同一秒内重建后复用相同的 Docker 元数据。
+type restoredVolume struct {
+	dockerVolume
+	root *os.File
+}
+
+func (d *Docker) checkRestoredVolume(ctx context.Context, w Workload, restored *restoredVolume) (dockerVolume, error) {
+	volume, err := d.localVolume(ctx, w, nil)
+	if err != nil {
+		return dockerVolume{}, err
+	}
+	if volume.Mountpoint != restored.Mountpoint || volume.Labels[migrationLabel] != restored.Labels[migrationLabel] {
+		return dockerVolume{}, errVolumeChanged
+	}
+	return volume, checkVolumeRoot(restored.root, volume.Mountpoint)
+}
+
 func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive string) error {
 	unlock, err := r.lockControl(ctx, m.Target.ID)
 	if err != nil {
@@ -272,6 +289,11 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 		return err
 	}
 	mountpoint := volume.Mountpoint
+	original, err := volumeRoot(mountpoint)
+	if err != nil {
+		return err
+	}
+	defer original.Close()
 	container, err := r.docker.inspect(ctx, w)
 	if err != nil && !isStatus(err, 404) {
 		return err
@@ -280,33 +302,40 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 		return errors.New("target unexpectedly running before cutover")
 	}
 	// 仅本次迁移创建的空卷允许写入。回迁到保留卷时只读核对，空卷也不能被覆盖。
-	retained := volume.Labels[migrationLabel] != m.ID
-	if !retained {
-		err = importVolume(ctx, mountpoint, archive)
-		if err != nil && !errors.Is(err, errTargetVolumeNotEmpty) {
+	restored := restoredVolume{dockerVolume: volume}
+	if volume.Labels[migrationLabel] == m.ID {
+		restored.root, err = importVolume(ctx, original, archive)
+		// 只有单纯的非空卷可以进入只读核验，不能忽略同时发生的清理或同步错误。
+		if err != nil && err != errTargetVolumeNotEmpty {
 			return err
 		}
 	}
-	if retained || errors.Is(err, errTargetVolumeNotEmpty) {
+	if restored.root != nil {
+		defer restored.root.Close()
+		// 部分 local 驱动用 _data 的 ctime 报告 CreatedAt，原子交换后必须重新取基准。
+		restored.dockerVolume, err = r.docker.checkRestoredVolume(ctx, w, &restored)
+		if err != nil {
+			return err
+		}
+	} else {
 		// 卷内容才是恢复事实；独立标记无法证明卷未被重建，重试核对实际摘要。
+		restored.root = original
 		var size archiveCounter
 		hash := sha256.New()
-		if verifyErr := writeVolume(ctx, mountpoint, io.MultiWriter(&size, hash)); verifyErr != nil {
+		if verifyErr := writeVolume(ctx, restored.root, io.MultiWriter(&size, hash)); verifyErr != nil {
 			return fmt.Errorf("verify target volume: %w", verifyErr)
 		}
 		if int64(size) != m.ArchiveSize || hex.EncodeToString(hash.Sum(nil)) != m.SHA256 {
 			return errors.New("retained data does not match migration archive; refusing to overwrite target volume")
 		}
-		// 上次交换可能在父目录同步前中断；摘要一致后仍必须确认目录落盘。
-		parent, syncErr := os.Open(filepath.Dir(mountpoint))
-		if syncErr != nil {
-			return syncErr
-		}
-		syncErr = parent.Sync()
-		parent.Close()
-		if syncErr != nil {
-			return syncErr
-		}
+	}
+	// 确认原空目录的移除落盘，重试也可能接续一次在交换后中断的恢复。
+	parent, err := volumeRoot(filepath.Dir(mountpoint))
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(parent.Sync(), parent.Close()); err != nil {
+		return err
 	}
 	current := func() error {
 		if err := r.checkEngine(ctx); err != nil {
@@ -325,7 +354,7 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 	}
 	container, err = r.docker.inspect(ctx, w)
 	if isStatus(err, 404) {
-		if err = r.docker.create(ctx, w, current, &volume); err != nil {
+		if err = r.docker.create(ctx, w, current, &restored); err != nil {
 			return err
 		}
 		container, err = r.docker.inspect(ctx, w)
@@ -341,5 +370,5 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 	if _, err = r.docker.apply(ctx, stopped, current); err != nil {
 		return err
 	}
-	return nil
+	return checkVolumeRoot(restored.root, mountpoint)
 }

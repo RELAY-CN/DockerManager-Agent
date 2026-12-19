@@ -9,18 +9,40 @@ import (
 )
 
 var errTargetVolumeNotEmpty = errors.New("target volume is not empty; retained data requires reconciliation")
+var errVolumeChanged = errors.New("restored volume changed")
+
+// 持有原目录句柄可防止 inode 被复用，Lstat 也会拒绝指回原目录的符号链接。
+func checkVolumeRoot(root *os.File, mountpoint string) error {
+	expected, err := root.Stat()
+	if err != nil {
+		return err
+	}
+	actual, err := os.Lstat(mountpoint)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(expected, actual) {
+		return errVolumeChanged
+	}
+	return nil
+}
 
 func sortArchiveEntries(entries []os.DirEntry) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 }
 
 func exportVolume(ctx context.Context, rootPath, destination string) error {
+	root, err := volumeRoot(rootPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	output, err := os.OpenFile(destination, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	var size archiveCounter
-	err = writeVolume(ctx, rootPath, io.MultiWriter(&size, output))
+	err = writeVolume(ctx, root, io.MultiWriter(&size, output))
 	if err == nil {
 		err = output.Sync()
 	}

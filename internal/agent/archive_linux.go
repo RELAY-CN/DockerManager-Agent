@@ -29,12 +29,7 @@ func volumeRoot(name string) (*os.File, error) {
 }
 
 // 导出和保留卷核验共用同一字节序列，只包含普通文件和目录。
-func writeVolume(ctx context.Context, rootPath string, output io.Writer) error {
-	root, err := volumeRoot(rootPath)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
+func writeVolume(ctx context.Context, root *os.File, output io.Writer) error {
 	writer := tar.NewWriter(output)
 	count := 0
 	var walk func(*os.File, string) error
@@ -107,37 +102,79 @@ func writeVolume(ctx context.Context, rootPath string, output io.Writer) error {
 		}
 		return nil
 	}
-	if err = walk(root, "."); err != nil {
+	if err := walk(root, "."); err != nil {
 		return err
 	}
 	return writer.Close()
 }
 
-func importVolume(ctx context.Context, mountpoint, archive string) error {
-	// 重试先检查已有卷，避免为已完成的恢复再次分配一份暂存树。
-	existing, err := volumeRoot(mountpoint)
-	if err != nil {
+func checkEmptyVolume(target *os.File) error {
+	if err := checkVolumeRoot(target, target.Name()); err != nil {
 		return err
 	}
-	names, err := existing.Readdirnames(1)
-	existing.Close()
+	names, err := target.Readdirnames(1)
 	if err != nil && err != io.EOF {
+		return err
+	}
+	// 交换前要复查，非空卷也要从头归档核验，不能跳过刚读到的条目。
+	if _, err = target.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	if len(names) != 0 {
 		return errTargetVolumeNotEmpty
 	}
-	parent := filepath.Dir(mountpoint)
-	stage, err := os.MkdirTemp(parent, ".dm-import-")
-	if err != nil {
-		return err
+	return nil
+}
+
+// 成功时把暂存目录的句柄交给调用方，交换后仍能核对实际恢复的目录。
+func importVolume(ctx context.Context, target *os.File, archive string) (*os.File, error) {
+	// 重试先检查已有卷，避免为已完成的恢复再次分配一份暂存树。
+	if err := checkEmptyVolume(target); err != nil {
+		return nil, err
 	}
-	defer os.RemoveAll(stage) // 仅清理本次创建于可信卷父目录中的私有暂存树。
+	parent, err := volumeRoot(filepath.Dir(target.Name()))
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	stage, err := os.MkdirTemp(parent.Name(), ".dm-import-")
+	if err != nil {
+		return nil, err
+	}
 	root, err := volumeRoot(stage)
 	if err != nil {
-		return err
+		return nil, errors.Join(err, os.Remove(stage))
 	}
-	defer root.Close()
+	if err = extractArchive(ctx, root, archive); err == nil {
+		err = checkVolumeRoot(root, stage)
+	}
+	if err == nil {
+		err = exchangeEmptyVolume(parent, stage, target)
+	}
+	if err != nil {
+		// 只递归清理自己的暂存树。交换后同步失败时，stage 已指向原卷。
+		defer root.Close()
+		if changed := checkVolumeRoot(root, stage); changed != nil {
+			return nil, fmt.Errorf("preserved directory %s: %w", stage, errors.Join(err, changed))
+		}
+		if cleanupErr := os.RemoveAll(stage); cleanupErr != nil {
+			return nil, errors.Join(err, cleanupErr)
+		}
+		return nil, err
+	}
+	// 交换后 stage 指向原卷，只允许移除空目录，不能递归清理并发写入的数据。
+	if err = checkVolumeRoot(target, stage); err != nil {
+		root.Close()
+		return nil, fmt.Errorf("preserved directory %s: %w", stage, err)
+	}
+	if err = os.Remove(stage); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func extractArchive(ctx context.Context, root *os.File, archive string) error {
 	input, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -243,26 +280,16 @@ func importVolume(ctx context.Context, mountpoint, archive string) error {
 			return e
 		}
 	}
-	existing, err = volumeRoot(mountpoint)
-	if err != nil {
+	return nil
+}
+
+func exchangeEmptyVolume(parent *os.File, stage string, target *os.File) error {
+	if err := checkEmptyVolume(target); err != nil {
 		return err
-	}
-	names, err = existing.Readdirnames(1)
-	existing.Close()
-	if err != nil && err != io.EOF {
-		return err
-	}
-	if len(names) != 0 {
-		return errTargetVolumeNotEmpty
 	}
 	// EXCHANGE 无空窗替换空卷目录，崩溃时数据要么仍在暂存区，要么完整处于目标卷。
-	fd, err := volumeRoot(parent)
-	if err != nil {
-		return err
-	}
-	defer fd.Close()
 	a, _ := syscall.BytePtrFromString(filepath.Base(stage))
-	b, _ := syscall.BytePtrFromString(filepath.Base(mountpoint))
+	b, _ := syscall.BytePtrFromString(filepath.Base(target.Name()))
 	var number uintptr
 	switch runtime.GOARCH {
 	case "amd64":
@@ -272,11 +299,12 @@ func importVolume(ctx context.Context, mountpoint, archive string) error {
 	default:
 		return errors.New("atomic volume restore unsupported on this architecture")
 	}
-	_, _, errno := syscall.Syscall6(number, fd.Fd(), uintptr(unsafe.Pointer(a)), fd.Fd(), uintptr(unsafe.Pointer(b)), 2, 0)
+	_, _, errno := syscall.Syscall6(number, parent.Fd(), uintptr(unsafe.Pointer(a)), parent.Fd(), uintptr(unsafe.Pointer(b)), 2, 0)
 	if errno != 0 {
 		return errno
 	}
-	return fd.Sync()
+	// 在清理原空目录和查询 Docker 之前，先确保持久化目录交换。
+	return parent.Sync()
 }
 
 func setArchiveTime(file *os.File, h *tar.Header) error {

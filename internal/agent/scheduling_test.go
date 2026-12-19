@@ -114,6 +114,54 @@ func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *test
 	}
 }
 
+func TestReconcileRotatesRetriesIndependently(t *testing.T) {
+	var items []Workload
+	for i := 1; i <= 10; i++ {
+		w := workloadFixture()
+		w.ID = fmt.Sprintf("%032x", i)
+		if i > 5 {
+			w.DesiredState = "stopped"
+		}
+		items = append(items, w)
+	}
+	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		fmt.Fprint(out, `{"ID":"stable"}`)
+	}))
+	defer engine.Close()
+	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/agent/workloads" {
+			json.NewEncoder(out).Encode(map[string]any{"items": items})
+			return
+		}
+		// 每个实例都在确认意图时失败，下一轮仍要给后续实例执行机会。
+		http.Error(out, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer manager.Close()
+	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.nodeID, r.engineID = items[0].NodeID, "stable"
+	defer r.stopExecutions()
+	for round := range 2 {
+		if err = r.reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range r.tasks {
+			<-task.done
+			task.retryAt = time.Time{} // 模拟退避已结束，允许前一批再次竞争。
+		}
+		if round == 0 && (len(r.tasks) != 8 || r.tasks[items[4].ID] != nil || r.tasks[items[9].ID] != nil) {
+			t.Fatal("expected four running and four stop tasks in the first round")
+		}
+	}
+	for _, w := range items {
+		if r.tasks[w.ID] == nil {
+			t.Errorf("retries starved %s workload %s", w.DesiredState, w.ID)
+		}
+	}
+}
+
 func TestCommandExpiresWaitingForSameWorkload(t *testing.T) {
 	r := &Runner{}
 	w := workloadFixture()
@@ -226,7 +274,7 @@ func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
 }
 
 func TestRunningReportRequiresStableProcess(t *testing.T) {
-	for _, mode := range []string{"stable", "already-running", "changed-start", "recreated", "missing-start", "zero-start", "future-start", "crashed", "resources", "ports", "cancelled"} {
+	for _, mode := range []string{"stable", "already-running", "changed-start", "recreated", "missing-start", "zero-start", "future-start", "crashed", "delayed-crash", "resources", "ports", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -269,6 +317,11 @@ func TestRunningReportRequiresStableProcess(t *testing.T) {
 					c.State.StartedAt = "0001-01-01T00:00:00Z"
 				case "future-start":
 					c.State.StartedAt = started().Add(time.Hour).Format(time.RFC3339Nano)
+				case "delayed-crash":
+					// Docker 在观察期内取样，但旧快照到达 Agent 时已经过了观察期。
+					if n == 3 {
+						time.Sleep(startupWindow)
+					}
 				case "cancelled":
 					time.AfterFunc(100*time.Millisecond, cancel)
 				}
@@ -278,7 +331,7 @@ func TestRunningReportRequiresStableProcess(t *testing.T) {
 						c.State.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
 					case "recreated":
 						c.ID = "replacement"
-					case "crashed":
+					case "crashed", "delayed-crash":
 						c.State.Restarting, c.State.ExitCode, c.State.OOMKilled, c.RestartCount = true, 137, true, 3
 					case "resources":
 						c.HostConfig.MemorySwap = 0
@@ -303,7 +356,7 @@ func TestRunningReportRequiresStableProcess(t *testing.T) {
 					} else if report.State != "error" || report.Error == "" || report.Resources != nil {
 						t.Errorf("confirmed unstable process: %+v", report)
 					}
-					if mode == "crashed" && (!strings.Contains(report.Error, "exitCode=137") || !strings.Contains(report.Error, "oomKilled=true") || !strings.Contains(report.Error, "restartCount=3")) {
+					if (mode == "crashed" || mode == "delayed-crash") && (!strings.Contains(report.Error, "exitCode=137") || !strings.Contains(report.Error, "oomKilled=true") || !strings.Contains(report.Error, "restartCount=3")) {
 						t.Errorf("missing crash details: %+v", report)
 					}
 				}

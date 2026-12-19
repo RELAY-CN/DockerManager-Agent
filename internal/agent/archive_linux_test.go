@@ -6,12 +6,41 @@ import (
 	"archive/tar"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func importTestVolume(t *testing.T, mountpoint, archive string) (*os.File, error) {
+	t.Helper()
+	target, err := volumeRoot(mountpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	return importVolume(t.Context(), target, archive)
+}
+
+func restoreTestVolume(t *testing.T, mountpoint, archive string) {
+	t.Helper()
+	root, err := importTestVolume(t, mountpoint, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	restored, err := root.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := os.Lstat(mountpoint)
+	if err != nil || !os.SameFile(restored, actual) {
+		t.Fatalf("restored directory does not match mountpoint: %v", err)
+	}
+}
 
 func TestArchiveRoundTripAndIsolation(t *testing.T) {
 	ctx := context.Background()
@@ -27,9 +56,7 @@ func TestArchiveRoundTripAndIsolation(t *testing.T) {
 	if err := exportVolume(ctx, source, archive); err != nil {
 		t.Fatal(err)
 	}
-	if err := importVolume(ctx, target, archive); err != nil {
-		t.Fatal(err)
-	}
+	restoreTestVolume(t, target, archive)
 	bytes, err := os.ReadFile(filepath.Join(target, "world", "data"))
 	if err != nil || string(bytes) != "game-state" {
 		t.Fatal(string(bytes), err)
@@ -46,7 +73,7 @@ func TestArchiveRoundTripAndIsolation(t *testing.T) {
 	if err != nil || size != actual || hash != actualHash {
 		t.Fatal("restored archive differs", size, actual, hash, actualHash, err)
 	}
-	if err := importVolume(ctx, target, archive); err == nil {
+	if _, err := importTestVolume(t, target, archive); err == nil {
 		t.Fatal("must not overwrite nonempty volume")
 	}
 	if err := os.Symlink("/etc/passwd", filepath.Join(source, "link")); err != nil {
@@ -69,9 +96,57 @@ func TestArchiveRoundTripAndIsolation(t *testing.T) {
 		}
 		w.Close()
 		f.Close()
-		if err := importVolume(ctx, t.TempDir(), archive+".bad"); err == nil {
+		if _, err := importTestVolume(t, t.TempDir(), archive+".bad"); err == nil {
 			t.Fatal("accepted traversal", name)
 		}
+	}
+}
+
+func TestArchiveExchangeRequiresOriginalEmptyDirectoryAndSync(t *testing.T) {
+	parent := t.TempDir()
+	mountpoint := filepath.Join(parent, "_data")
+	stage := filepath.Join(parent, "stage")
+	for _, path := range []string{mountpoint, stage} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target, err := volumeRoot(mountpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	if err = checkEmptyVolume(target); err != nil {
+		t.Fatal(err)
+	}
+	// O_PATH 可以作为 renameat2 的目录参数，但 fsync 会失败，能区分交换和落盘。
+	const oPath = 0x200000
+	fd, err := syscall.Open(parent, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := os.NewFile(uintptr(fd), parent)
+	defer dir.Close()
+	if err = os.Rename(mountpoint, mountpoint+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(mountpoint, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = exchangeEmptyVolume(dir, stage, target); !errors.Is(err, errVolumeChanged) {
+		t.Fatalf("replaced directory reached exchange: %v", err)
+	}
+	if err = os.Rename(mountpoint, mountpoint+".other"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(mountpoint+".original", mountpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err = exchangeEmptyVolume(dir, stage, target); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("expected directory sync failure after exchange, got %v", err)
+	}
+	if err = checkVolumeRoot(target, stage); err != nil {
+		t.Fatalf("original directory lost after sync failure: %v", err)
 	}
 }
 
@@ -100,9 +175,7 @@ func TestArchiveExcludesInterruptedUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := t.TempDir()
-	if err := importVolume(ctx, target, archive); err != nil {
-		t.Fatal(err)
-	}
+	restoreTestVolume(t, target, archive)
 	content, err := os.ReadFile(filepath.Join(target, "config"))
 	if err != nil || string(content) != "original" {
 		t.Fatal(string(content), err)

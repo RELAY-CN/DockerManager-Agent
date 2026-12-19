@@ -306,7 +306,7 @@ func (d *Docker) pull(ctx context.Context, image string) error {
 	}
 }
 
-func (d *Docker) create(ctx context.Context, w Workload, current func() error, restored *dockerVolume) error {
+func (d *Docker) create(ctx context.Context, w Workload, current func() error, restored *restoredVolume) error {
 	if err := d.pull(ctx, w.Spec.Image); err != nil {
 		return err
 	}
@@ -316,14 +316,7 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error, r
 	}
 	mount := map[string]any{"Type": "volume", "Source": "dm-" + w.ID, "Target": w.Spec.DataPath}
 	if restored != nil {
-		// 拉取期间丢失或重建的卷不能替代已校验的卷，空存档也不能被镜像默认文件填充。
-		volume, err := d.localVolume(ctx, w, nil)
-		if err != nil {
-			return err
-		}
-		if volume.Mountpoint != restored.Mountpoint || volume.CreatedAt != restored.CreatedAt || volume.Labels[migrationLabel] != restored.Labels[migrationLabel] {
-			return errors.New("restored volume changed during image pull")
-		}
+		// 空存档不能被镜像默认文件填充。
 		mount["VolumeOptions"] = map[string]bool{"NoCopy": true}
 	} else if _, err := d.volume(ctx, w, map[string]string{ownerLabel: w.ID}); err != nil {
 		return err
@@ -357,6 +350,15 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error, r
 	var result struct{ Warnings []string }
 	if err := current(); err != nil {
 		return err
+	}
+	if restored != nil {
+		volume, err := d.checkRestoredVolume(ctx, w, restored)
+		if err != nil {
+			return err
+		}
+		if volume.CreatedAt != restored.CreatedAt {
+			return errors.New("restored volume changed during image pull")
+		}
 	}
 	err := d.mutate(ctx, w, "create", "POST", "/containers/create?name=dm-"+w.ID, config, &result)
 	// 名称冲突可能来自上次成功但响应丢失；后续 inspect 必须再次验证归属。
@@ -550,7 +552,7 @@ func (container inspection) verifyApplied(w Workload) error {
 }
 
 // 刚启动的进程可能立即退出。只为新进程补足观察时间，重启后不能沿用旧进程的运行时长。
-func (d *Docker) reportResources(ctx context.Context, w Workload, c inspection) (*Resources, error) {
+func (d *Docker) reportResources(ctx context.Context, w Workload, c inspection, requestedAt time.Time) (*Resources, error) {
 	if err := c.verifyApplied(w); err != nil {
 		return nil, err
 	}
@@ -559,8 +561,9 @@ func (d *Docker) reportResources(ctx context.Context, w Workload, c inspection) 
 		if err != nil || started.IsZero() || started.After(time.Now()) {
 			return nil, errors.New("invalid container start time")
 		}
-		if remaining := time.Until(started.Add(startupWindow)); remaining > 0 {
-			if !wait(ctx, remaining) {
+		// 响应延迟不代表进程仍存活，观察期内发出的请求必须在期满后重新取证。
+		if deadline := started.Add(startupWindow); requestedAt.Before(deadline) {
+			if remaining := time.Until(deadline); remaining > 0 && !wait(ctx, remaining) {
 				return nil, ctx.Err()
 			}
 			next, err := d.inspect(ctx, w)
