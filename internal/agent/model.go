@@ -16,16 +16,18 @@ type Port struct {
 
 // Spec 是控制面发放的不可变容器规格。
 type Spec struct {
-	Name      string            `json:"name"`
-	NodeID    string            `json:"nodeId,omitempty"`
-	ClusterID string            `json:"clusterId,omitempty"`
-	Image     string            `json:"image"`
-	Command   []string          `json:"command,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	CPUMillis int64             `json:"cpuMillis"`
-	MemoryMiB int64             `json:"memoryMiB"`
-	DataPath  string            `json:"dataPath"`
-	Ports     []Port            `json:"ports,omitempty"`
+	Name        string            `json:"name"`
+	NodeID      string            `json:"nodeId,omitempty"`
+	ClusterID   string            `json:"clusterId,omitempty"`
+	Image       string            `json:"image"`
+	Command     []string          `json:"command,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	CPUMillis   int64             `json:"cpuMillis"`
+	MemoryMiB   int64             `json:"memoryMiB"`
+	DataPath    string            `json:"dataPath"`
+	Ports       []Port            `json:"ports,omitempty"`
+	BackupLimit int               `json:"backupLimit,omitempty"`
+	DiskMiB     int64             `json:"diskMiB,omitempty"`
 }
 
 // Workload 包含当前期望修订，节点只回报自己观察到的结果。
@@ -59,6 +61,7 @@ func (w Workload) resources() Resources {
 
 // Report 关联执行修订；迟到回执由主控拒绝。
 type Report struct {
+	DiskMiB   int64      `json:"diskMiB,omitempty"`
 	Revision  uint64     `json:"revision"`
 	State     string     `json:"state"`
 	Error     string     `json:"error,omitempty"`
@@ -89,6 +92,12 @@ func validate(w Workload) error {
 		return nil
 	}
 	r := w.resources()
+	if s.BackupLimit < 0 || s.BackupLimit > 20 {
+		return errors.New("invalid backup limit")
+	}
+	if s.DiskMiB < 0 || s.DiskMiB > 16_777_216 {
+		return errors.New("invalid disk quota")
+	}
 	if r.CPUMillis < s.CPUMillis || r.CPUMillis > 1_024_000 || r.MemoryMiB < s.MemoryMiB || r.MemoryMiB > 16_777_216 {
 		return errors.New("invalid resource upgrade")
 	}

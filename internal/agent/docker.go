@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -31,6 +32,7 @@ type Docker struct {
 	base     string
 	api      string
 	stateDir string
+	diskMiB  int64
 }
 
 // NewDocker 创建本机客户端，不提供未加密 TCP 入口。
@@ -41,7 +43,15 @@ func NewDocker(socket string) (*Docker, error) {
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
 	}, MaxIdleConnsPerHost: 4, ResponseHeaderTimeout: 60 * time.Second, IdleConnTimeout: 60 * time.Second}
-	return &Docker{client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Docker redirects are not allowed") }}, base: "http://docker", stateDir: "/var/lib/dockermanager-agent/pending"}, nil
+	var disk int64
+	if value := os.Getenv("DM_DISK_MIB"); value != "" {
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 || n > 1<<30 {
+			return nil, errors.New("invalid DM_DISK_MIB")
+		}
+		disk = n
+	}
+	return &Docker{client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Docker redirects are not allowed") }}, base: "http://docker", stateDir: "/var/lib/dockermanager-agent/pending", diskMiB: disk}, nil
 }
 
 // Close 释放连接池；应在执行循环全部退出后调用。
@@ -315,9 +325,14 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error, r
 		return err
 	}
 	mount := map[string]any{"Type": "volume", "Source": "dm-" + w.ID, "Target": w.Spec.DataPath}
-	if restored != nil {
+	if restored != nil || w.Spec.DiskMiB > 0 {
 		// 空存档不能被镜像默认文件填充。
 		mount["VolumeOptions"] = map[string]bool{"NoCopy": true}
+		if restored == nil {
+			if _, err := d.localVolume(ctx, w, map[string]string{ownerLabel: w.ID}); err != nil {
+				return err
+			}
+		}
 	} else if _, err := d.volume(ctx, w, map[string]string{ownerLabel: w.ID}); err != nil {
 		return err
 	}
@@ -440,6 +455,11 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 			return "", err
 		}
 	}
+	if w.DesiredState == "running" && w.Spec.DiskMiB > 0 {
+		if err = d.guardQuota(ctx, w, container, current); err != nil {
+			return "", err
+		}
+	}
 	target := w.resources()
 	if !container.matchesResources(target) {
 		if err = current(); err != nil {
@@ -513,6 +533,23 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 		return "", err
 	}
 	return w.DesiredState, nil
+}
+
+// 配额丢失时先按正常停服流程保存数据。控制面或引擎身份不明时禁止操作容器。
+func (d *Docker) guardQuota(ctx context.Context, w Workload, c inspection, current func() error) error {
+	volume, err := d.inspectLocalVolume(ctx, w, nil)
+	if err != nil {
+		// Docker 查询失败不能证明配额失效，拒绝确认本次修订，等待下次复核。
+		return err
+	}
+	err = d.volumeQuota(volume, w.Spec.DiskMiB, false)
+	if err == nil || !c.State.Running {
+		return err
+	}
+	if e := current(); e != nil {
+		return errors.Join(err, e)
+	}
+	return errors.Join(err, d.mutate(ctx, w, "stop", "POST", stopPath(w, c.ID), nil, nil))
 }
 
 // Docker 暂停或自动重启时仍可能标记 Running，停止和迁移仍需按原始标志防止双写。

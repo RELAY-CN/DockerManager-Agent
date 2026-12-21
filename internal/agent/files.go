@@ -96,6 +96,18 @@ func (d *Docker) Files(ctx context.Context, w Workload, payload []byte) ([]byte,
 
 // 归属、迁移标签和挂载点必须来自同一次检查，避免误用另一份同名卷的写入权限。
 func (d *Docker) localVolume(ctx context.Context, w Workload, createLabels map[string]string) (dockerVolume, error) {
+	volume, err := d.inspectLocalVolume(ctx, w, createLabels)
+	if err != nil {
+		return dockerVolume{}, err
+	}
+	initialize := createLabels != nil && (createLabels[migrationLabel] == "" || volume.Labels[migrationLabel] == createLabels[migrationLabel])
+	if err := d.volumeQuota(volume, w.Spec.DiskMiB, initialize); err != nil {
+		return dockerVolume{}, err
+	}
+	return volume, nil
+}
+
+func (d *Docker) inspectLocalVolume(ctx context.Context, w Workload, createLabels map[string]string) (dockerVolume, error) {
 	volume, err := d.volume(ctx, w, createLabels)
 	if err != nil {
 		return dockerVolume{}, err
@@ -108,4 +120,22 @@ func (d *Docker) localVolume(ctx context.Context, w Workload, createLabels map[s
 		return dockerVolume{}, errors.New("file access requires an owned default local Docker volume")
 	}
 	return volume, nil
+}
+
+func (d *Docker) volumeQuota(volume dockerVolume, limit int64, initialize bool) error {
+	if limit == 0 {
+		return nil
+	}
+	if d.diskMiB < limit {
+		return errors.New("disk quota unavailable on this node")
+	}
+	if err := quotaReady(volume.Mountpoint, limit); err != nil {
+		return err
+	}
+	root, err := volumeRoot(volume.Mountpoint)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return enforceProject(root, limit, initialize)
 }

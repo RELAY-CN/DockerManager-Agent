@@ -66,6 +66,32 @@ func TestAttachConsoleDemultiplexesDockerFrames(t *testing.T) {
 	}
 }
 
+func TestConsoleLogsUsesDockerUnixCursor(t *testing.T) {
+	w := workloadFixture()
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/json") {
+			json.NewEncoder(rw).Encode(map[string]any{"Id": "id", "Config": map[string]any{"Labels": labelsFor(w)}})
+			return
+		}
+		if got := req.URL.Query().Get("since"); got != "1797832035.000000008" {
+			t.Errorf("expected Unix seconds with nanoseconds, got %q", got)
+		}
+		writeConsoleFrame(t, rw, 1, []byte("reply\n"))
+	}))
+	defer server.Close()
+	d := &Docker{client: server.Client(), base: server.URL}
+	var output bytes.Buffer
+	if err := d.ConsoleLogs(context.Background(), w, "2026-12-21T06:47:15.000000008+01:00", &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "reply\n" {
+		t.Fatalf("output = %q", output.String())
+	}
+	if err := d.ConsoleLogs(context.Background(), w, "bad-cursor", io.Discard); err == nil {
+		t.Fatal("expected invalid cursor rejection")
+	}
+}
+
 func TestSendConsoleCommandDoesNotWaitForProcessExit(t *testing.T) {
 	w := workloadFixture()
 	input := make(chan string, 1)

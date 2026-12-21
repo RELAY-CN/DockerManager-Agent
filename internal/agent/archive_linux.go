@@ -127,7 +127,7 @@ func checkEmptyVolume(target *os.File) error {
 }
 
 // 成功时把暂存目录的句柄交给调用方，交换后仍能核对实际恢复的目录。
-func importVolume(ctx context.Context, target *os.File, archive string) (*os.File, error) {
+func importVolume(ctx context.Context, target *os.File, archive string, diskMiB int64) (*os.File, error) {
 	// 重试先检查已有卷，避免为已完成的恢复再次分配一份暂存树。
 	if err := checkEmptyVolume(target); err != nil {
 		return nil, err
@@ -145,7 +145,10 @@ func importVolume(ctx context.Context, target *os.File, archive string) (*os.Fil
 	if err != nil {
 		return nil, errors.Join(err, os.Remove(stage))
 	}
-	if err = extractArchive(ctx, root, archive); err == nil {
+	if err = enforceProject(root, diskMiB, true); err == nil {
+		err = extractArchive(ctx, root, archive)
+	}
+	if err == nil {
 		err = checkVolumeRoot(root, stage)
 	}
 	if err == nil {
@@ -287,7 +290,11 @@ func exchangeEmptyVolume(parent *os.File, stage string, target *os.File) error {
 	if err := checkEmptyVolume(target); err != nil {
 		return err
 	}
-	// EXCHANGE 无空窗替换空卷目录，崩溃时数据要么仍在暂存区，要么完整处于目标卷。
+	return exchangeVolume(parent, stage, target)
+}
+
+func exchangeVolume(parent *os.File, stage string, target *os.File) error {
+	// EXCHANGE 无空窗替换目录，崩溃时数据要么仍在暂存区，要么完整处于目标卷。
 	a, _ := syscall.BytePtrFromString(filepath.Base(stage))
 	b, _ := syscall.BytePtrFromString(filepath.Base(target.Name()))
 	var number uintptr

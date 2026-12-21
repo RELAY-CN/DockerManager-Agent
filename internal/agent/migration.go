@@ -97,62 +97,17 @@ func (r *Runner) executeMigration(ctx context.Context, m migrationTask) error {
 		if err != nil {
 			return err
 		}
-		f, err := os.Open(archive)
-		if err != nil {
+		if err = r.uploadArchive(ctx, "/migrations/"+m.ID, archive, size); err != nil {
 			return err
-		}
-		defer f.Close()
-		for offset := int64(0); offset < size; {
-			buffer := make([]byte, min(int64(archiveChunkBytes), size-offset))
-			if _, err = io.ReadFull(f, buffer); err != nil {
-				return err
-			}
-			if err = r.request(ctx, "POST", "/migrations/"+m.ID+"/archive", map[string]any{"offset": offset, "data": buffer}, nil); err != nil {
-				return err
-			}
-			offset += int64(len(buffer))
 		}
 		if err = r.request(ctx, "POST", "/migrations/"+m.ID+"/complete", map[string]any{"size": size, "sha256": checksum}, nil); err != nil {
 			return err
 		}
 	} else if m.State == "IMPORTING" && m.TargetNodeID == r.nodeID {
-		if m.ArchiveSize < 1024 || m.ArchiveSize > maxArchiveBytes || len(m.SHA256) != 64 {
-			return errors.New("invalid migration archive metadata")
-		}
-		f, err := os.OpenFile(archive, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		size, checksum := m.ArchiveSize, m.SHA256
+		err := r.downloadArchive(ctx, "/migrations/"+m.ID, archive, size, checksum)
 		if err != nil {
 			return err
-		}
-		err = func() error {
-			defer f.Close()
-			for offset := int64(0); offset < m.ArchiveSize; {
-				var chunk struct {
-					Offset int64
-					Data   []byte
-					Size   int64
-				}
-				if e := r.request(ctx, "GET", fmt.Sprintf("/migrations/%s/archive?offset=%d", m.ID, offset), nil, &chunk); e != nil {
-					return e
-				}
-				if chunk.Offset != offset || chunk.Size != m.ArchiveSize || len(chunk.Data) == 0 || len(chunk.Data) > archiveChunkBytes || offset+int64(len(chunk.Data)) > m.ArchiveSize {
-					return errors.New("invalid archive chunk")
-				}
-				if _, e := f.Write(chunk.Data); e != nil {
-					return e
-				}
-				offset += int64(len(chunk.Data))
-			}
-			return f.Sync()
-		}()
-		if err != nil {
-			return err
-		}
-		size, checksum, err := archiveDigest(archive)
-		if err != nil {
-			return err
-		}
-		if size != m.ArchiveSize || checksum != m.SHA256 {
-			return errors.New("migration archive checksum mismatch")
 		}
 		if err = r.importMigration(ctx, m, archive); err != nil {
 			return err
@@ -304,7 +259,7 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 	// 仅本次迁移创建的空卷允许写入。回迁到保留卷时只读核对，空卷也不能被覆盖。
 	restored := restoredVolume{dockerVolume: volume}
 	if volume.Labels[migrationLabel] == m.ID {
-		restored.root, err = importVolume(ctx, original, archive)
+		restored.root, err = importVolume(ctx, original, archive, w.Spec.DiskMiB)
 		// 只有单纯的非空卷可以进入只读核验，不能忽略同时发生的清理或同步错误。
 		if err != nil && err != errTargetVolumeNotEmpty {
 			return err
@@ -320,12 +275,11 @@ func (r *Runner) importMigration(ctx context.Context, m migrationTask, archive s
 	} else {
 		// 卷内容才是恢复事实；独立标记无法证明卷未被重建，重试核对实际摘要。
 		restored.root = original
-		var size archiveCounter
-		hash := sha256.New()
-		if verifyErr := writeVolume(ctx, restored.root, io.MultiWriter(&size, hash)); verifyErr != nil {
+		size, checksum, verifyErr := volumeDigest(ctx, restored.root)
+		if verifyErr != nil {
 			return fmt.Errorf("verify target volume: %w", verifyErr)
 		}
-		if int64(size) != m.ArchiveSize || hex.EncodeToString(hash.Sum(nil)) != m.SHA256 {
+		if size != m.ArchiveSize || checksum != m.SHA256 {
 			return errors.New("retained data does not match migration archive; refusing to overwrite target volume")
 		}
 	}

@@ -90,18 +90,18 @@ func (d *Docker) attachConsole(ctx context.Context, w Workload, input io.Reader,
 
 // ConsoleLogs 读取有限日志快照，绝不占用无限的 Docker follow 连接。
 func (d *Docker) ConsoleLogs(ctx context.Context, w Workload, since string, output io.Writer) error {
+	query := url.Values{"stdout": {"1"}, "stderr": {"1"}, "timestamps": {"1"}, "tail": {"200"}, "follow": {"0"}}
 	if since != "" {
-		if _, err := time.Parse(time.RFC3339Nano, since); err != nil {
+		cursor, err := time.Parse(time.RFC3339Nano, since)
+		if err != nil {
 			return errors.New("invalid console log cursor")
 		}
+		// Engine API 使用 Unix 秒和纳秒。保留完整精度，浏览器才能按边界日志去重。
+		query.Set("since", fmt.Sprintf("%d.%09d", cursor.Unix(), cursor.Nanosecond()))
 	}
 	container, err := d.inspect(ctx, w)
 	if err != nil {
 		return err
-	}
-	query := url.Values{"stdout": {"1"}, "stderr": {"1"}, "timestamps": {"1"}, "tail": {"200"}, "follow": {"0"}}
-	if since != "" {
-		query.Set("since", since)
 	}
 	response, err := d.request(ctx, "GET", "/containers/"+url.PathEscape(container.ID)+"/logs?"+query.Encode(), nil)
 	if err != nil {

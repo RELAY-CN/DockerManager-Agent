@@ -14,6 +14,59 @@ func workloadFixture() Workload {
 	return Workload{ID: strings.Repeat("a", 32), NodeID: strings.Repeat("b", 32), Revision: 1, DesiredState: "running", Spec: Spec{Name: "server", Image: "registry.example.com:5000/game@sha256:" + strings.Repeat("a", 64), CPUMillis: 500, MemoryMiB: 128, DataPath: "/data", Ports: []Port{{ContainerPort: 25565, Protocol: "udp", HostPort: 25000}}}}
 }
 
+func TestQuotaCheckDoesNotStopOnDockerReadFailure(t *testing.T) {
+	for _, endpoint := range []string{"/volumes/", "/info"} {
+		t.Run(endpoint, func(t *testing.T) {
+			w := workloadFixture()
+			w.Spec.DiskMiB = 64
+			engine := &fakeEngine{exists: true, running: true, labels: labelsFor(w), volume: true, volumeLabels: map[string]string{ownerLabel: w.ID}}
+			handler := engine.handler(t)
+			server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if strings.HasPrefix(req.URL.Path, dockerAPI+endpoint) {
+					http.Error(out, "engine busy", http.StatusServiceUnavailable)
+					return
+				}
+				handler(out, req)
+			}))
+			defer server.Close()
+			d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir(), diskMiB: 64}
+			if state, err := d.Apply(t.Context(), w); state != "" || !isStatus(err, http.StatusServiceUnavailable) {
+				t.Fatalf("expected Docker read error, got %q %v", state, err)
+			}
+			if !engine.running || len(engine.stopTimeouts) != 0 {
+				t.Fatal("Docker read failure interrupted the running game")
+			}
+		})
+	}
+}
+
+func TestRunningWorkloadStopsWhenQuotaIsLost(t *testing.T) {
+	w := workloadFixture()
+	w.Spec.DiskMiB = 64
+	engine := &fakeEngine{exists: true, running: true, labels: labelsFor(w), volume: true, volumeLabels: map[string]string{ownerLabel: w.ID}}
+	handler := engine.handler(t)
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case dockerAPI + "/volumes/dm-" + w.ID:
+			json.NewEncoder(out).Encode(dockerVolume{Name: "dm-" + w.ID, Driver: "local", Scope: "local", Mountpoint: "/docker/volumes/dm-" + w.ID + "/_data", Labels: engine.volumeLabels})
+		case dockerAPI + "/info":
+			fmt.Fprintln(out, `{"DockerRootDir":"/docker"}`)
+		default:
+			handler(out, req)
+		}
+	}))
+	defer server.Close()
+	d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir()}
+	for range 2 {
+		if _, err := d.Apply(t.Context(), w); err == nil || !strings.Contains(err.Error(), "disk quota unavailable") {
+			t.Fatalf("expected quota error, got %v", err)
+		}
+	}
+	if engine.running || len(engine.stopTimeouts) != 1 || engine.starts != 0 {
+		t.Fatal("expected one protective stop and no restart", engine.stopTimeouts, engine.starts)
+	}
+}
+
 func TestMissingContainerRequiresPinnedImageBeforePull(t *testing.T) {
 	engine := &fakeEngine{}
 	handler := engine.handler(t)

@@ -10,9 +10,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +30,7 @@ type Runner struct {
 	controlMu                    sync.Mutex
 	controlLocks                 map[string]chan struct{}
 	metrics                      metricSampler
+	backupsEnabled               atomic.Bool
 }
 
 type execution struct {
@@ -108,8 +113,26 @@ func (r *Runner) request(ctx context.Context, method, path string, body, out any
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Content-Type", "application/json")
+	if (path == "/register" || path == "/heartbeat") && runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
+		req.Header.Set("X-DM-Backups", "1")
+		if r.docker != nil && r.docker.diskMiB > 0 {
+			var info struct{ DockerRootDir string }
+			check, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := r.docker.json(check, "GET", "/info", nil, &info)
+			cancel()
+			if err == nil && filepath.IsAbs(info.DockerRootDir) {
+				err = quotaReady(filepath.Join(info.DockerRootDir, "volumes"), r.docker.diskMiB)
+				if err == nil {
+					req.Header.Set("X-DM-Disk-MiB", strconv.FormatInt(r.docker.diskMiB, 10))
+				}
+			}
+			if err != nil {
+				slog.Warn("disk scheduling disabled", "error", err)
+			}
+		}
+	}
 	client := r.http
-	if strings.HasPrefix(path, "/migrations/") && strings.HasSuffix(path, "/complete") {
+	if (strings.HasPrefix(path, "/migrations/") || strings.HasPrefix(path, "/backups/")) && strings.HasSuffix(path, "/complete") {
 		copy := *r.http
 		copy.Timeout = 5 * time.Minute
 		client = &copy
@@ -148,6 +171,7 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 	var node struct {
 		ID               string `json:"id"`
 		MetricsSupported bool   `json:"metricsSupported"`
+		BackupSupported  bool   `json:"backupSupported"`
 	}
 	body["ready"] = ready
 	body["resourceReports"] = true
@@ -175,6 +199,7 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 		r.engineID = id
 	}
 	r.metrics.supported.Store(ready && node.MetricsSupported)
+	r.backupsEnabled.Store(ready && node.BackupSupported)
 	return identityErr
 }
 
@@ -257,6 +282,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer workers.Wait()
 	workers.Add(1)
 	go func() { defer workers.Done(); r.migrations(ctx) }()
+	workers.Add(1)
+	go func() { defer workers.Done(); r.backups(ctx) }()
 	defer r.http.CloseIdleConnections()
 	defer r.stopExecutions()
 	for {
@@ -486,6 +513,11 @@ func (r *Runner) execute(ctx context.Context, w Workload) error {
 		container, inspectErr := r.docker.inspect(ctx, w)
 		if inspectErr == nil {
 			report.Resources, err = r.docker.reportResources(ctx, w, container, requestedAt)
+			if err == nil && state == "running" && w.Spec.DiskMiB > 0 {
+				if err = r.docker.guardQuota(ctx, w, container, current); err == nil {
+					report.DiskMiB = w.Spec.DiskMiB
+				}
+			}
 		} else if state == "stopped" && isStatus(inspectErr, 404) {
 			// 迁移归档后会移除已确认停止的源容器。未确认的升配仍需实际额度证据。
 			if w.ObservedRevision == w.Revision && w.ObservedState == "stopped" {

@@ -22,7 +22,7 @@ func importTestVolume(t *testing.T, mountpoint, archive string) (*os.File, error
 		t.Fatal(err)
 	}
 	defer target.Close()
-	return importVolume(t.Context(), target, archive)
+	return importVolume(t.Context(), target, archive, 0)
 }
 
 func restoreTestVolume(t *testing.T, mountpoint, archive string) {
