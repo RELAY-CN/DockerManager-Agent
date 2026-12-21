@@ -56,6 +56,8 @@ bash scripts/package.sh v0.1.0 arm64
 
 目标为 Linux、systemd、Python 3.9+ 和 Docker Engine。Agent 启动时协商 API v1.41–v1.45；宿主必须支持 memory、swap、CPU quota 和 PID 限制。能力缺失的节点不接受新调度，但仍可停止或删除已有容器。先在 DockerManager 新建节点，配置公开连接地址、端口范围及扣除系统开销后的容量，保存一次展示的节点凭证。
 
+玩家端口发布到 `0.0.0.0`，会监听所有 IPv4 网卡。请为节点端口池预留独占范围，在上游防火墙或 Docker 的 `DOCKER-USER` 链限制来源。主控将同端口和固定容器端口模板都解析成数字，Agent 按 `hostPort:containerPort/protocol` 发布。确认运行时核对实际发布的数量、绑定地址、端口和协议，忽略只声明 EXPOSE 的未发布项。游戏进程还须在容器内正确监听，Docker 的运行回执不保证游戏已经可以连接。
+
 从可信来源取得包内的 `deploy.py`，传入独立的下载前缀和主控根地址：
 
 ```bash

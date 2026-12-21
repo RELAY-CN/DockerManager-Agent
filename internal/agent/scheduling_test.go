@@ -208,7 +208,7 @@ func TestStoppedMissingContainerDoesNotPull(t *testing.T) {
 }
 
 func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
-	for _, mode := range []string{"exited", "started", "resources", "ports"} {
+	for _, mode := range []string{"exited", "started", "resources", "ports", "loopback", "unexpected"} {
 		t.Run(mode, func(t *testing.T) {
 			w := workloadFixture()
 			if mode == "started" {
@@ -243,6 +243,10 @@ func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
 					c.HostConfig.MemorySwap = 0
 				case "ports":
 					c.NetworkSettings.Ports = nil
+				case "loopback":
+					c.NetworkSettings.Ports["25565/udp"][0].HostIP = "127.0.0.1"
+				case "unexpected":
+					c.NetworkSettings.Ports["5123/tcp"] = c.NetworkSettings.Ports["25565/udp"]
 				default:
 					c.State.Running = !c.State.Running
 				}

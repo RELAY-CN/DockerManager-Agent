@@ -572,15 +572,18 @@ func (container inspection) verifyApplied(w Workload) error {
 		return errors.New("Docker resource limits do not match reservation")
 	}
 	if container.State.Running {
+		// 镜像的 EXPOSE 可能产生空条目，只核对实际发布的绑定。
+		published := 0
+		for _, bindings := range container.NetworkSettings.Ports {
+			published += len(bindings)
+		}
+		if published != len(w.Spec.Ports) {
+			return errors.New("published port count does not match reservation")
+		}
 		for _, p := range w.Spec.Ports {
 			key := fmt.Sprintf("%d/%s", p.ContainerPort, p.Protocol)
-			ok := false
-			for _, binding := range container.NetworkSettings.Ports[key] {
-				if binding.HostPort == strconv.Itoa(p.HostPort) {
-					ok = true
-				}
-			}
-			if !ok {
+			bindings := container.NetworkSettings.Ports[key]
+			if len(bindings) != 1 || bindings[0].HostIP != "0.0.0.0" || bindings[0].HostPort != strconv.Itoa(p.HostPort) {
 				return errors.New("published ports do not match reserved ports")
 			}
 		}

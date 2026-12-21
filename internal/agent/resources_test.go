@@ -83,7 +83,7 @@ func TestResourceUpdateVerifiesLimitsAndRetainsUnconfirmedResponse(t *testing.T)
 					json.NewEncoder(out).Encode(map[string]any{"Id": "container", "Config": map[string]any{"Labels": labels},
 						"State": map[string]bool{"Running": running}, "HostConfig": map[string]int64{
 							"Memory": resources.MemoryMiB * 1024 * 1024, "MemorySwap": resources.MemoryMiB * 1024 * 1024, "NanoCpus": resources.CPUMillis * 1000000},
-						"NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostPort": "25000"}}}}})
+						"NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "25000"}}}}})
 				case strings.HasSuffix(path, "/stop"):
 					running = false
 					out.WriteHeader(204)

@@ -139,6 +139,8 @@ func TestMigrationChecksImageBeforeArchiveOrVolumeAccess(t *testing.T) {
 
 func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 	w := workloadFixture()
+	w.Spec.Ports = append(w.Spec.Ports, Port{ContainerPort: 11111, Protocol: "tcp", HostPort: 11111})
+	var bindings map[string][]map[string]string
 	exists, running, volume := false, false, false
 	creates, deletes := 0, 0
 	labels := map[string]string{}
@@ -155,7 +157,7 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 				http.Error(rw, "missing", 404)
 				return
 			}
-			json.NewEncoder(rw).Encode(map[string]any{"Id": "container-id", "HostConfig": map[string]int64{"Memory": 128 * 1024 * 1024, "MemorySwap": 128 * 1024 * 1024, "NanoCpus": 500_000_000}, "Config": map[string]any{"Labels": labels}, "State": map[string]any{"Running": running}, "NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "25000"}}}}})
+			json.NewEncoder(rw).Encode(map[string]any{"Id": "container-id", "HostConfig": map[string]int64{"Memory": 128 * 1024 * 1024, "MemorySwap": 128 * 1024 * 1024, "NanoCpus": 500_000_000}, "Config": map[string]any{"Labels": labels}, "State": map[string]any{"Running": running}, "NetworkSettings": map[string]any{"Ports": bindings}})
 		case path == "/images/create":
 			if r.URL.Query().Get("fromImage") != w.Spec.Image {
 				t.Error("pull lost the approved image digest")
@@ -215,7 +217,14 @@ func TestDockerReplayKeepsOneContainerAndVolume(t *testing.T) {
 			if len(cfg.Mounts) != 1 || cfg.Mounts[0].VolumeOptions != nil {
 				t.Error("ordinary creation must retain image volume initialization")
 			}
-			if cfg.Memory != 128*1024*1024 || cfg.NanoCPUs != 500_000_000 || cfg.Privileged || len(cfg.Binds) != 0 || len(cfg.PortBindings["25565/udp"]) != 1 || cfg.PortBindings["25565/udp"][0]["HostPort"] != "25000" {
+			bindings = cfg.PortBindings
+			for key, host := range map[string]string{"25565/udp": "25000", "11111/tcp": "11111"} {
+				if b := bindings[key]; len(b) != 1 || b[0]["HostPort"] != host || b[0]["HostIp"] != "0.0.0.0" {
+					t.Errorf("wrong binding for %s: %v", key, b)
+				}
+			}
+			bindings["8080/tcp"] = nil // 镜像声明但未发布的端口。
+			if cfg.Memory != 128*1024*1024 || cfg.NanoCPUs != 500_000_000 || cfg.Privileged || len(cfg.Binds) != 0 {
 				t.Error("unsafe or incorrect Docker create configuration")
 			}
 			if exists {
