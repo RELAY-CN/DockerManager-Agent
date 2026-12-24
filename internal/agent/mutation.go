@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type pendingMutation struct {
@@ -150,10 +150,26 @@ func (d *Docker) mutate(ctx context.Context, w Workload, action, method, path st
 	if err = d.syncState(); err != nil {
 		return err
 	}
-	// 修订取消只打断拉取/读取；已经发出的变更必须等待响应，超时保留持久标记。
-	operation, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	// 修订取消只打断拉取/读取；停止操作须覆盖 Docker 等待游戏退出的完整宽限期。
+	timeout := dockerMutationTimeout
+	client := d.client
+	var stopTransport *http.Transport
+	if action == "stop" {
+		timeout = gracefulStopTimeout + gracefulStopMargin
+		if transport, ok := d.client.Transport.(*http.Transport); ok {
+			stopTransport = transport.Clone()
+			stopTransport.ResponseHeaderTimeout = timeout
+			copy := *d.client
+			copy.Transport = stopTransport
+			client = &copy
+		}
+	}
+	if stopTransport != nil {
+		defer stopTransport.CloseIdleConnections()
+	}
+	operation, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	err = d.json(operation, method, path, body, out)
+	err = d.jsonWithClient(operation, client, method, path, body, out)
 	var status *dockerError
 	definite := err == nil || (errors.As(err, &status) && status.status >= 400 && status.status < 500 && status.status != 408)
 	if definite {

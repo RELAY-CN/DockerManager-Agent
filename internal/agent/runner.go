@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,15 +24,17 @@ import (
 
 // Runner 持节点凭证出站连接控制面，心跳与容器执行独立运行。
 type Runner struct {
-	url, token, nodeID, engineID string
-	http                         *http.Client
-	docker                       *Docker
-	tasks                        map[string]*execution
-	taskCursor                   map[bool]string
-	controlMu                    sync.Mutex
-	controlLocks                 map[string]chan struct{}
-	metrics                      metricSampler
-	backupsEnabled               atomic.Bool
+	url, nodeID, engineID string
+	signingKey            ed25519.PrivateKey
+	epoch                 atomic.Pointer[string]
+	http                  *http.Client
+	docker                *Docker
+	tasks                 map[string]*execution
+	taskCursor            map[bool]string
+	controlMu             sync.Mutex
+	controlLocks          map[string]chan struct{}
+	metrics               metricSampler
+	backupsEnabled        atomic.Bool
 }
 
 type execution struct {
@@ -89,29 +93,32 @@ func NewRunner(address, token string, docker *Docker) (*Runner, error) {
 	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(address, "?#") || (u.Path != "" && u.Path != "/") {
 		return nil, errors.New("manager URL must be an absolute origin")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")) {
-		return nil, errors.New("manager URL requires HTTPS except on loopback")
+	if u.Scheme != "https" {
+		return nil, errors.New("manager URL requires HTTPS")
 	}
-	if len(token) < 32 {
-		return nil, errors.New("DM_NODE_TOKEN must contain at least 32 characters")
+	version, rest, _ := strings.Cut(token, "_")
+	id, secret, _ := strings.Cut(rest, "_")
+	seed, err := hex.DecodeString(secret)
+	if version != "dm2" || !idPattern.MatchString(id) || err != nil || len(seed) != ed25519.SeedSize || secret != strings.ToLower(secret) {
+		return nil, errors.New("DM_NODE_TOKEN requires a dm2 credential; rotate it on the existing manager node")
 	}
-	return &Runner{url: u.Scheme + "://" + u.Host, token: token, docker: docker, http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("manager redirects are not allowed") }}}, nil
+	return &Runner{url: u.Scheme + "://" + u.Host, nodeID: id, signingKey: ed25519.NewKeyFromSeed(seed), docker: docker,
+		http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("manager redirects are not allowed") }}}, nil
 }
 
 func (r *Runner) request(ctx context.Context, method, path string, body, out any) error {
-	var input io.Reader
+	var data []byte
 	if body != nil {
-		data, e := json.Marshal(body)
+		var e error
+		data, e = json.Marshal(body)
 		if e != nil {
 			return e
 		}
-		input = bytes.NewReader(data)
 	}
-	req, e := http.NewRequestWithContext(ctx, method, r.url+"/api/v1/agent"+path, input)
+	req, e := http.NewRequestWithContext(ctx, method, r.url+"/api/v1/agent"+path, bytes.NewReader(data))
 	if e != nil {
 		return e
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Content-Type", "application/json")
 	if (path == "/register" || path == "/heartbeat") && runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
 		req.Header.Set("X-DM-Backups", "1")
@@ -137,7 +144,7 @@ func (r *Runner) request(ctx context.Context, method, path string, body, out any
 		copy.Timeout = 5 * time.Minute
 		client = &copy
 	}
-	res, e := client.Do(req)
+	res, e := r.doSigned(client, req, data)
 	if e != nil {
 		return e
 	}
@@ -191,11 +198,10 @@ func (r *Runner) heartbeat(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if !idPattern.MatchString(node.ID) || (r.nodeID != "" && r.nodeID != node.ID) {
+	if r.nodeID != node.ID {
 		return errors.New("manager changed node identity")
 	}
 	if path == "/register" {
-		r.nodeID = node.ID
 		r.engineID = id
 	}
 	r.metrics.supported.Store(ready && node.MetricsSupported)

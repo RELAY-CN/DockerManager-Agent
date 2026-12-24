@@ -91,7 +91,7 @@ func TestMetricsNegotiationSurvivesManagerDowngrade(t *testing.T) {
 	}))
 	defer engine.Close()
 	var calls atomic.Int32
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			t.Error(err)
@@ -108,7 +108,7 @@ func TestMetricsNegotiationSurvivesManagerDowngrade(t *testing.T) {
 		json.NewEncoder(out).Encode(map[string]any{"id": w.NodeID, "metricsSupported": i == 2})
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL})
+	r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL})
 	if err != nil {
 		t.Fatal(err)
 	}

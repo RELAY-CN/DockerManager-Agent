@@ -26,8 +26,8 @@ def normalize_url(value, origin=False):
     url = urlsplit(value)
     if not url.hostname or url.username or url.password or "?" in value or "#" in value or any(c.isspace() for c in value):
         raise ValueError("URL 必须包含主机，不能包含认证、查询、片段或空白")
-    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")):
-        raise ValueError("URL 必须使用 HTTPS；本机测试允许 HTTP")
+    if url.scheme != "https" and (origin or url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1", "::1")):
+        raise ValueError("主控必须使用 HTTPS，只有本机测试下载允许 HTTP")
     if origin and url.path not in ("", "/"):
         raise ValueError("DockerManager API 地址必须是根地址，不支持路径前缀")
     _ = url.port
@@ -80,11 +80,26 @@ def unpack(archive, destination):
     if actual != expected:
         raise ValueError("压缩包文件与校验清单不一致")
 
+def check_credential(token):
+    if not re.fullmatch(r"dm2_[0-9a-f]{32}_[0-9a-f]{64}", token):
+        raise ValueError("请先在主控原节点换发 dm2 凭证，更新 DM_NODE_TOKEN")
+
 def ensure_config(path, endpoint, token_file=None):
     """首次安装创建 0600 配置；升级原样保留，密钥不写入命令行或输出。"""
     if path.exists():
         if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
             raise ValueError("已有配置必须是权限 0600 的普通文件")
+        if not IS_MANAGER:
+            # 在切换二进制之前拦下旧协议，保留已有配置供管理员原地更新。
+            values = {}
+            for line in path.read_text("utf-8").splitlines():
+                key, sep, value = line.partition("=")
+                if sep and key.strip() in ("DM_MANAGER_URL", "DM_NODE_TOKEN"):
+                    values[key.strip()] = value.strip().strip("'\"")
+            if not values.get("DM_MANAGER_URL", "").startswith("https://"):
+                raise ValueError("请先把 DM_MANAGER_URL 更新为 HTTPS 主控根地址")
+            normalize_url(values["DM_MANAGER_URL"], origin=True)
+            check_credential(values.get("DM_NODE_TOKEN", ""))
         return False
     if not endpoint:
         raise ValueError("首次安装必须传入 " + ("--public-url" if IS_MANAGER else "--manager-url"))
@@ -95,8 +110,7 @@ def ensure_config(path, endpoint, token_file=None):
                   "DM_ADMIN_TOKEN": secrets.token_urlsafe(48), "DM_SERVICE_TOKEN": secrets.token_urlsafe(48)}
     else:
         token = Path(token_file).read_text("utf-8").strip() if token_file else getpass.getpass("节点凭证（隐藏输入）: ").strip()
-        if len(token) < 32 or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
-            raise ValueError("节点凭证格式不合法")
+        check_credential(token)
         values = {"DM_MANAGER_URL": endpoint, "DM_NODE_TOKEN": token,
                   "DM_DOCKER_SOCKET": "/var/run/docker.sock", "DM_LOCK_FILE": "/run/dockermanager-agent/agent.lock"}
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

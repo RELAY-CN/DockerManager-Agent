@@ -62,7 +62,7 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	var completed atomic.Int32
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/api/v1/agent/migrations/" + m.ID + "/archive":
 			offset, _ := strconv.Atoi(req.URL.Query().Get("offset"))
@@ -197,7 +197,7 @@ func TestMigrationImportReplayChecksActualVolume(t *testing.T) {
 				}
 			}
 			// 每轮重建执行器，恢复不得依赖内存或独立的已导入标记。
-			r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: state})
+			r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL, stateDir: state})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -319,7 +319,7 @@ func TestMigrationExportWaitsForOrdinaryDelete(t *testing.T) {
 		}
 	}))
 	defer engine.Close()
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if strings.HasSuffix(req.URL.Path, "/report") {
 			fmt.Fprint(out, `{}`)
 		} else {
@@ -327,7 +327,7 @@ func TestMigrationExportWaitsForOrdinaryDelete(t *testing.T) {
 		}
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: state})
+	r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL, stateDir: state})
 	if err != nil {
 		t.Fatal(err)
 	}

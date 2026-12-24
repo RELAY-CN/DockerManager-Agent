@@ -41,7 +41,7 @@ func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *test
 		}
 	}))
 	defer docker.Close()
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		latest := first
 		if cancelled.Load() {
 			latest.Revision++
@@ -68,7 +68,7 @@ func TestBlockedPullDoesNotBlockDeletionAndCancelledRevisionCannotCreate(t *test
 		}
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
+	r, err := newTestRunner(manager, &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestReconcileRotatesRetriesIndependently(t *testing.T) {
 		fmt.Fprint(out, `{"ID":"stable"}`)
 	}))
 	defer engine.Close()
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if req.URL.Path == "/api/v1/agent/workloads" {
 			json.NewEncoder(out).Encode(map[string]any{"items": items})
 			return
@@ -137,7 +137,7 @@ func TestReconcileRotatesRetriesIndependently(t *testing.T) {
 		http.Error(out, "unavailable", http.StatusServiceUnavailable)
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL})
+	r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
 			}))
 			defer engine.Close()
 			var reports atomic.Int32
-			manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+			manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 				if req.Method == "POST" {
 					reports.Add(1)
 					var report Report
@@ -265,7 +265,7 @@ func TestReportRejectsDriftOnFinalInspection(t *testing.T) {
 				json.NewEncoder(out).Encode(w)
 			}))
 			defer manager.Close()
-			r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
+			r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -346,7 +346,7 @@ func TestRunningReportRequiresStableProcess(t *testing.T) {
 				json.NewEncoder(out).Encode(c)
 			}))
 			defer engine.Close()
-			manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+			manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 				if req.Method == "POST" {
 					reports.Add(1)
 					var report Report
@@ -367,7 +367,7 @@ func TestRunningReportRequiresStableProcess(t *testing.T) {
 				json.NewEncoder(out).Encode(w)
 			}))
 			defer manager.Close()
-			r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
+			r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -432,7 +432,7 @@ func TestMissingUpgradedContainerCannotConfirmOrRepeatStop(t *testing.T) {
 	}))
 	defer engine.Close()
 	var reports atomic.Int32
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if req.Method == "POST" {
 			reports.Add(1)
 			var report Report
@@ -443,7 +443,7 @@ func TestMissingUpgradedContainerCannotConfirmOrRepeatStop(t *testing.T) {
 		json.NewEncoder(out).Encode(w)
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
+	r, err := newTestRunner(manager, &Docker{client: engine.Client(), base: engine.URL, stateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,6 +25,11 @@ const specLabel = "io.relay-cn.dockermanager.spec"
 const dockerAPI = "/v1.45"
 const maxOpenFiles = 65_536
 const startupWindow = 2 * time.Second
+const dockerResponseHeaderTimeout = 60 * time.Second
+const gracefulStopSeconds = 120
+const gracefulStopTimeout = gracefulStopSeconds * time.Second
+const gracefulStopMargin = 30 * time.Second
+const dockerMutationTimeout = 2 * time.Minute
 
 // Docker 仅通过本机 Unix socket 操作 Engine，持久记录结果不明的容器变更。
 type Docker struct {
@@ -42,7 +47,7 @@ func NewDocker(socket string) (*Docker, error) {
 	}
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
-	}, MaxIdleConnsPerHost: 4, ResponseHeaderTimeout: 60 * time.Second, IdleConnTimeout: 60 * time.Second}
+	}, MaxIdleConnsPerHost: 4, ResponseHeaderTimeout: dockerResponseHeaderTimeout, IdleConnTimeout: 60 * time.Second}
 	var disk int64
 	if value := os.Getenv("DM_DISK_MIB"); value != "" {
 		n, err := strconv.ParseInt(value, 10, 64)
@@ -69,6 +74,10 @@ func isStatus(err error, status int) bool {
 }
 
 func (d *Docker) request(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	return d.requestWithClient(ctx, d.client, method, path, body)
+}
+
+func (d *Docker) requestWithClient(ctx context.Context, client *http.Client, method, path string, body any) (*http.Response, error) {
 	var input io.Reader
 	if body != nil {
 		encoded, e := json.Marshal(body)
@@ -89,7 +98,7 @@ func (d *Docker) request(ctx context.Context, method, path string, body any) (*h
 		return nil, e
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, e := d.client.Do(req)
+	res, e := client.Do(req)
 	if e != nil {
 		return nil, e
 	}
@@ -105,7 +114,11 @@ func (d *Docker) request(ctx context.Context, method, path string, body any) (*h
 }
 
 func (d *Docker) json(ctx context.Context, method, path string, body, out any) error {
-	r, e := d.request(ctx, method, path, body)
+	return d.jsonWithClient(ctx, d.client, method, path, body, out)
+}
+
+func (d *Docker) jsonWithClient(ctx context.Context, client *http.Client, method, path string, body, out any) error {
+	r, e := d.requestWithClient(ctx, client, method, path, body)
 	if e != nil {
 		return e
 	}
@@ -386,9 +399,9 @@ func (d *Docker) create(ctx context.Context, w Workload, current func() error, r
 	return err
 }
 
-// stopPath 返回停止请求路径；强制停止修订使用零等待，其余给游戏 30 秒保存数据。
+// stopPath 为正常关服留出足够时间保存较大的世界；强制停止仍立即发送 SIGKILL。
 func stopPath(w Workload, id string) string {
-	timeout := 30
+	timeout := gracefulStopSeconds
 	if w.ForceStopRevision == w.Revision {
 		timeout = 0
 	}

@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import secrets
 from pathlib import Path
 import tarfile
 import tempfile
@@ -59,12 +60,23 @@ class DeploymentTest(unittest.TestCase):
             target = Path(temp) / "config.env"
             token = Path(temp) / "token"
             token.write_text("x" * 40)
+            with self.assertRaisesRegex(ValueError, "dm2"):
+                deploy.ensure_config(target, "https://manager.example", token)
+            token.write_text("dm2_" + secrets.token_hex(16) + "_" + secrets.token_hex(32))
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                deploy.ensure_config(target, "http://localhost:8080", token)
             self.assertTrue(deploy.ensure_config(target, "https://manager.example", token))
             before = target.read_bytes()
             if os.name != "nt":
                 self.assertFalse(deploy.ensure_config(target, "https://changed.example", token))
                 self.assertEqual(before, target.read_bytes())
                 self.assertEqual(0o600, target.stat().st_mode & 0o777)
+                target.write_bytes(before.replace(b"https://manager.example", b"http://localhost:8080"))
+                with self.assertRaisesRegex(ValueError, "HTTPS"):
+                    deploy.ensure_config(target, "https://changed.example", token)
+                target.write_text("DM_MANAGER_URL=https://manager.example\nDM_NODE_TOKEN=old\n")
+                with self.assertRaisesRegex(ValueError, "dm2"):
+                    deploy.ensure_config(target, None)
 
     def test_unsafe_archives_and_unlisted_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeEngine struct {
@@ -97,7 +99,7 @@ func TestRestartRunsOncePerRevisionAndKillSkipsGracePeriod(t *testing.T) {
 	apply("running")
 	w.Revision, w.DesiredState = 5, "stopped"
 	apply("stopped")
-	if strings.Join(engine.stopTimeouts, ",") != "0,30" {
+	if strings.Join(engine.stopTimeouts, ",") != "0,120" {
 		t.Fatalf("expected forced then graceful stop, got %v", engine.stopTimeouts)
 	}
 
@@ -142,7 +144,7 @@ func TestRestartRecoversAfterLostPowerResponse(t *testing.T) {
 					t.Fatalf("resume: got %s, %v", state, err)
 				}
 			}
-			if engine.starts != 2 || strings.Join(engine.stopTimeouts, ",") != "30" {
+			if engine.starts != 2 || strings.Join(engine.stopTimeouts, ",") != "120" {
 				t.Fatalf("wanted one graceful restart, got %d starts and timeouts %v", engine.starts, engine.stopTimeouts)
 			}
 		})
@@ -173,5 +175,69 @@ func TestLegacyUnconfirmedRestartRequiresReconciliation(t *testing.T) {
 	}
 	if engine.starts != 1 {
 		t.Fatal("ambiguous legacy restart must not be repeated")
+	}
+}
+
+func TestGracefulStopExtendsResponseHeaderTimeoutWithoutMutatingClient(t *testing.T) {
+	engine := &fakeEngine{exists: true, running: true}
+	w := workloadFixture()
+	engine.labels = labelsFor(w)
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/stop") {
+			time.Sleep(25 * time.Millisecond)
+		}
+		engine.handler(t)(rw, r)
+	}))
+	defer server.Close()
+	transport := server.Client().Transport.(*http.Transport)
+	transport.ResponseHeaderTimeout = 5 * time.Millisecond
+	d := &Docker{client: server.Client(), base: server.URL, stateDir: t.TempDir()}
+	if err := d.mutate(context.Background(), w, "stop", "POST", stopPath(w, "container-id"), nil, nil); err != nil {
+		t.Fatalf("graceful stop should outlive the default response timeout: %v", err)
+	}
+	if got := transport.ResponseHeaderTimeout; got != 5*time.Millisecond {
+		t.Fatalf("stop changed shared transport timeout to %s", got)
+	}
+}
+
+type mutationRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn mutationRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestMutationKeepsBoundedDeadlineAfterIntentCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		want   time.Duration
+	}{{"stop", 150 * time.Second}, {"start", 120 * time.Second}} {
+		t.Run(tc.action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			called := false
+			client := &http.Client{Transport: mutationRoundTripper(func(req *http.Request) (*http.Response, error) {
+				called = true
+				cancel() // Docker 已收到变更后，意图取消不能缩短等待回执的期限。
+				if err := req.Context().Err(); err != nil {
+					t.Fatalf("sent mutation inherited intent cancellation: %v", err)
+				}
+				deadline, ok := req.Context().Deadline()
+				if remaining := time.Until(deadline); !ok || remaining > tc.want || remaining < tc.want-time.Second {
+					t.Fatalf("expected %s request deadline, got %s (present=%t)", tc.want, remaining, ok)
+				}
+				return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})}
+			d := &Docker{client: client, base: "http://docker", stateDir: t.TempDir()}
+			w := workloadFixture()
+			if err := d.mutate(ctx, w, tc.action, "POST", "/containers/container-id/"+tc.action, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !called {
+				t.Fatal("mutation did not reach Docker")
+			}
+			if _, err := os.Stat(d.marker(w.ID)); !os.IsNotExist(err) {
+				t.Fatalf("confirmed mutation must clear its pending marker: %v", err)
+			}
+		})
 	}
 }

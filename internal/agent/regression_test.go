@@ -64,8 +64,8 @@ func TestRunnerContinuesPagesAfterStaleReport(t *testing.T) {
 		}
 	}))
 	defer docker.Close()
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("t", 32) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "DM2 "+first.NodeID+":") {
 			t.Error("missing authentication")
 		}
 		if strings.HasSuffix(r.URL.Path, "/report") {
@@ -92,7 +92,7 @@ func TestRunnerContinuesPagesAfterStaleReport(t *testing.T) {
 		}
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
+	r, err := newTestRunner(manager, &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestRunnerRejectsReplacementEngine(t *testing.T) {
 		}
 	}))
 	defer docker.Close()
-	manager := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	manager := newTestManager(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if strings.HasSuffix(req.URL.Path, "/workloads") {
 			json.NewEncoder(out).Encode(map[string]any{"items": []Workload{workloadFixture()}})
 			return
@@ -142,7 +142,7 @@ func TestRunnerRejectsReplacementEngine(t *testing.T) {
 		json.NewEncoder(out).Encode(map[string]string{"id": nodeID})
 	}))
 	defer manager.Close()
-	r, err := NewRunner(manager.URL, strings.Repeat("t", 32), &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
+	r, err := newTestRunner(manager, &Docker{client: docker.Client(), base: docker.URL, stateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}

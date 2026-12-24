@@ -15,7 +15,8 @@ WorkingDirectory=/opt/dockermanager-agent/current
 ExecStart=/opt/dockermanager-agent/current/dockermanager-agent
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=45
+# 普通停机可能等待 Docker 和游戏保存世界的完整宽限期。
+TimeoutStopSec=180
 UMask=0077
 NoNewPrivileges=true
 CapabilityBoundingSet=~CAP_SYS_RESOURCE

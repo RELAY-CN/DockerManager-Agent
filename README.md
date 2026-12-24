@@ -67,9 +67,13 @@ sudo python3 deploy.py \
   --manager-url https://manager.example.com
 ```
 
-脚本隐藏输入节点凭证，也可使用 `--node-token-file /root/node-token` 从受保护文件读取；不支持把密钥直接放在命令行参数里。首次生成 `/etc/dockermanager-agent/config.env`，权限 0600。
+脚本隐藏输入节点凭证，也可使用 `--node-token-file /root/node-token` 从受保护文件读取。首次生成 `/etc/dockermanager-agent/config.env`，权限 0600。`DM_NODE_TOKEN` 包含节点 ID 和 Ed25519 私钥种子，只交给对应 Agent，避免写入命令行、日志和镜像。
 
-下载 URL 为 `https://downloads.example.com/agent/dockermanager-agent_v0.1.0_linux_amd64.tar.gz`。下载前缀可以包含任意目录；`--manager-url` 只接受根 origin，Agent 固定调用 `/api/v1/agent/*`。未带协议默认 HTTPS，仅 loopback 允许 HTTP。用 `--print-url` 检查下载路径，用 `--archive <包>` 本地安装，或用 `--sha256 <可信摘要>` 校验下载包。
+下载 URL 为 `https://downloads.example.com/agent/dockermanager-agent_v0.1.0_linux_amd64.tar.gz`。下载前缀可以包含任意目录。用 `--print-url` 检查下载路径，用 `--archive <包>` 本地安装，或用 `--sha256 <可信摘要>` 校验下载包。
+
+`--manager-url` 只接受 HTTPS 根地址，即使连接本机也要校验证书。安装参数未带协议时补全 HTTPS。使用私有 CA 时先将其加入节点信任库，并确保证书包含访问的主机名。Agent 固定访问 `/api/v1/agent/*`，拒绝重定向。主控反向代理须保留路径、查询和签名头，禁止缓存。
+
+主控与节点应开启时间同步，时钟偏差须在 ±30 秒内。Agent 通过 HTTPS 读取主控本次启动的随机值，使用 DM2 对请求、时间戳和单次随机数签名，校验成功响应回显的随机数。主控重启明确拒绝旧随机值时自动补签一次。网络中断或普通鉴权失败不会触发此补发。
 
 默认 `DM_DOCKER_SOCKET=/var/run/docker.sock`。服务以 root 运行，因为控制 Docker 等同主机管理权限。节点凭证只能操作分配给自己的工作负载。一个 Docker Engine 只能绑定一个节点身份；进程锁和服务管理防止同机双 Agent。
 
@@ -81,7 +85,9 @@ systemd unit 允许写 `/var/lib/docker/volumes`。使用自定义 Docker data-r
 
 升级前先核对只有 tag 的历史实例，处理完这类实例正在进行或等待重试的迁移。新版主控在停源前拒绝发起此类迁移。新版 Agent 在创建容器前要求镜像带固定的 SHA-256 摘要，迁移两端还须使用相同的镜像引用。已有容器仍可启停和删除，容器丢失后不能再凭 tag 重建。删除保留卷，请先备份数据并核对原镜像。
 
-先升级主控，再升级 Agent，确认节点 `ready=true`、`resourceReports=true` 及套餐要求的存储能力后启用 SFE 新购。Agent 按完整实例 ID 串行执行电源、文件、游戏命令、备份、恢复和迁移中的本地卷操作。等待锁的命令到期即退出。不同实例的慢镜像拉取不会占用停止或删除任务的锁。
+**从旧版 Bearer 升级时需安排控制面维护窗口。** 暂停新购并等待在途任务结束，先升级主控，再在原节点选择「换发凭证」。更新已有 0600 配置的 `DM_MANAGER_URL` 和 `DM_NODE_TOKEN`，再运行新版安装器。旧凭证无法签名，安装器会在切换程序前拒绝旧配置。原节点 ID、Engine 和数据卷保持不变。换发后旧 Agent 无法管理实例，已有容器继续运行。新版启动后确认心跳、`ready=true`、`resourceReports=true` 及套餐要求的存储能力再启用新购。
+
+Agent 按完整实例 ID 串行执行电源、文件、游戏命令、备份、恢复和迁移中的本地卷操作。等待锁的命令到期即退出。不同实例的慢镜像拉取不会占用停止或删除任务的锁。
 
 Agent 每 5 秒读取意图。启动或拉取、停止或删除这两组任务各允许 4 个并发，每组从上次派发的最后一个实例之后继续轮转。执行成功的实例在 1 分钟后可以再次复核，执行失败的实例在 15 秒后可以重试。任务积压时，实际等待时间还取决于可用的执行名额。
 
@@ -93,7 +99,7 @@ CPU 根据相邻计数差与时间差计算，单核为 100%。内存按 Docker 
 
 `/var/lib/dockermanager-agent/pending` 保存已发出但结果未确认的 Docker 变更，systemd 的 `StateDirectory` 保留该目录。断连或 Agent 重启后先核对实际结果，无法确认时保留容量与订单，禁止凭 404 提前退款。资源更新响应丢失时，即使 `HostConfig` 已显示新额度，也不能证明运行时更新完成，必须人工核对。若日志持续出现 `unconfirmed Docker`，管理员应先禁用该节点调度、停止 Agent 并重启 Docker，确保旧 Docker 请求不再执行；核对标记对应的容器归属、实际状态及 cgroup 额度后才可移除对应标记，再启动 Agent。不要清空整个目录；Docker 重启会影响该主机上的容器，应安排维护窗口。
 
-游戏重启先给当前进程 30 秒退出，Agent 确认停止并记录修订后启动容器。如果 Agent 在两步之间中断，恢复时继续启动。旧版遗留的 `unconfirmed Docker restart` 只有动作名，运行状态无法证明那次重启是否生效，需要按上面的步骤人工核对。
+游戏重启先给当前进程 120 秒退出，Agent 确认停止并记录修订后启动容器。Docker 客户端为停止请求单独保留额外 30 秒响应余量，避免游戏已保存但 Docker 响应超时。强制停止仍使用零秒宽限期。如果 Agent 在两步之间中断，恢复时继续启动。旧版遗留的 `unconfirmed Docker restart` 只有动作名，运行状态无法证明那次重启是否生效，需要按上面的步骤人工核对。
 
 Agent 只在进程运行满 2 秒后确认 `running`。如果首次检查在这 2 秒内发出，即使 Docker 延迟返回，Agent 也会在观察期结束后重新核对容器、进程启动时间、资源和端口。暂停、自动重启或观察期内进程被替换会报告错误。遇到退出或自动重启时，可从错误中的 `exitCode`、`oomKilled`、`restartCount` 排查原因。Docker 继续按 `unless-stopped` 自动重启。运行回执只反映最后一次检查时的状态，游戏是否已加载存档并接受连接还需单独验证。
 
