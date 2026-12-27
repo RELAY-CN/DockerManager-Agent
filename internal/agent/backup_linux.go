@@ -20,10 +20,16 @@ func restoreBackup(ctx context.Context, original *os.File, archive string, b bac
 	}
 	if n == b.TargetSize && sum == b.TargetSHA256 {
 		// 在交换之后丢回执的情况下，必须同时证实原卷仍在。相同内容无需交换。
-		if n != b.Size || sum != b.SHA256 {
-			old, e := volumeRoot(stage)
-			if e != nil {
+		var old *os.File
+		if n == b.Size && sum == b.SHA256 {
+			if _, e := os.Lstat(stage); !errors.Is(e, os.ErrNotExist) {
 				return errors.Join(errUnconfirmedRestore, e)
+			}
+		}
+		if n != b.Size || sum != b.SHA256 {
+			old, err = volumeRoot(stage)
+			if err != nil {
+				return errors.Join(errUnconfirmedRestore, err)
 			}
 			defer old.Close()
 			size, hash, e := volumeDigest(ctx, old)
@@ -33,8 +39,13 @@ func restoreBackup(ctx context.Context, original *os.File, archive string, b bac
 		} else if e := download(); e != nil {
 			return errors.Join(errBackupVerification, e)
 		}
-		if e := errors.Join(current(), parent.Sync()); e != nil {
+		if e := errors.Join(current(), checkVolumeRoot(parent, parent.Name()), checkVolumeRoot(original, original.Name()), parent.Sync()); e != nil {
 			return errors.Join(errUnconfirmedRestore, e)
+		}
+		if old != nil {
+			if e := checkVolumeRoot(old, stage); e != nil {
+				return errors.Join(errUnconfirmedRestore, e)
+			}
 		}
 		return nil
 	}
@@ -44,36 +55,53 @@ func restoreBackup(ctx context.Context, original *os.File, archive string, b bac
 		}
 		return errBackupChanged
 	}
-	// 交换后的回执重试只依赖本地双卷证据，避免网络故障把已完成的切换误报为失败。
-	if err = download(); err != nil {
-		return errors.Join(errBackupVerification, err)
-	}
-	// 固定名称防止进程中断后覆盖已有回退目录。未知目录留给管理员核查。
-	if err = os.Mkdir(stage, 0700); err != nil {
-		return err
+	// 下载中断不应留下空树。下载期间若有同名目录出现，留到重领时再核验。
+	_, err = os.Lstat(stage)
+	created := errors.Is(err, os.ErrNotExist)
+	if created {
+		if err = download(); err != nil {
+			return errors.Join(errBackupVerification, err)
+		}
+		if err = os.Mkdir(stage, 0700); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return errors.Join(errUnconfirmedRestore, err)
+			}
+			return err
+		}
+	} else if err != nil {
+		return errors.Join(errUnconfirmedRestore, err)
 	}
 	root, err := volumeRoot(stage)
 	if err != nil {
-		return errors.Join(err, os.Remove(stage))
+		return errors.Join(errUnconfirmedRestore, err)
 	}
 	defer root.Close()
-	exchanged := false
 	defer func() {
-		if !exchanged && err != nil {
-			if e := checkVolumeRoot(root, stage); e != nil {
-				err = errors.Join(err, e)
-				return
-			}
-			err = errors.Join(err, os.RemoveAll(stage))
+		if err == nil || errors.Is(err, errUnconfirmedRestore) {
+			return
+		}
+		if checkVolumeRoot(root, original.Name()) == nil && checkVolumeRoot(original, stage) == nil {
+			err = errors.Join(errUnconfirmedRestore, err)
+			return
+		}
+		// 只有本次新建、尚未交换且身份仍可确认的目录可以清理。
+		if !created {
+			err = errors.Join(errUnconfirmedRestore, err)
+		} else if e := checkVolumeRoot(root, stage); e != nil {
+			err = errors.Join(errUnconfirmedRestore, err, e)
+		} else if e := os.RemoveAll(stage); e != nil {
+			err = errors.Join(errUnconfirmedRestore, err, e)
 		}
 	}()
-	if err = enforceProject(root, b.DiskMiB, true); err != nil {
+	if err = enforceProject(root, b.DiskMiB, created); err != nil {
 		return err
 	}
-	if err = extractArchive(ctx, root, archive); err != nil {
-		return err
+	if created {
+		if err = extractArchive(ctx, root, archive); err != nil {
+			return err
+		}
 	}
-	n, sum, err = volumeDigest(ctx, root)
+	n, sum, err = digestVolumeTree(ctx, root, !created)
 	if err != nil || n != b.TargetSize || sum != b.TargetSHA256 {
 		return errors.Join(errBackupVerification, err)
 	}
@@ -88,12 +116,8 @@ func restoreBackup(ctx context.Context, original *os.File, archive string, b bac
 		return err
 	}
 	if err = exchangeVolume(parent, stage, original); err != nil {
-		if checkVolumeRoot(root, stage) != nil {
-			return errors.Join(errUnconfirmedRestore, err)
-		}
 		return err
 	}
-	exchanged = true
 	if err = errors.Join(checkVolumeRoot(original, stage), checkVolumeRoot(root, original.Name())); err != nil {
 		return errors.Join(errUnconfirmedRestore, err)
 	}

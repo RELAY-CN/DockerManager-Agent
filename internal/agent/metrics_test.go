@@ -136,7 +136,9 @@ func TestMetricsResumeAfterInterruptedBatch(t *testing.T) {
 	var round, calls atomic.Int32
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	engine := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	// 用进程内传输控制取消时点，避免本机连接排队先耗尽单次采样预算。
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		out := httptest.NewRecorder()
 		id := strings.Split(strings.TrimPrefix(req.URL.Path, dockerAPI+"/containers/"), "/")[0]
 		if strings.HasPrefix(id, "dm-") {
 			if round.Load() == 1 {
@@ -145,18 +147,18 @@ func TestMetricsResumeAfterInterruptedBatch(t *testing.T) {
 					cancel()
 				}
 				<-req.Context().Done()
-				return
+				return nil, req.Context().Err()
 			}
 			w := workloadFixture()
 			w.ID = strings.TrimPrefix(id, "dm-")
 			json.NewEncoder(out).Encode(map[string]any{"Id": w.ID, "Config": map[string]any{"Labels": labelsFor(w)}, "State": map[string]bool{"Running": true}})
-			return
+			return out.Result(), nil
 		}
 		n := round.Load()
 		fmt.Fprintf(out, `{"read":"2026-12-12T00:00:0%dZ","cpu_stats":{"cpu_usage":{"total_usage":%d}},"memory_stats":{"usage":%d},"networks":{"eth0":{"rx_bytes":0,"tx_bytes":0}}}`, n, n, n)
-	}))
-	defer engine.Close()
-	r := Runner{docker: &Docker{client: engine.Client(), base: engine.URL}}
+		return out.Result(), nil
+	})
+	r := Runner{docker: &Docker{client: &http.Client{Transport: transport}, base: "http://docker"}}
 	r.metrics.supported.Store(true)
 	r.sampleBatch(t.Context(), workloads)
 	round.Store(1)

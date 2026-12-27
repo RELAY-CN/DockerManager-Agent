@@ -423,7 +423,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	}
 	if w.DesiredState == "deleted" {
 		if isStatus(err, 404) {
-			return "deleted", d.clearRestarted(w.ID)
+			return "deleted", errors.Join(d.clearRestarted(w.ID), d.clearCrash(w.ID))
 		}
 		if err != nil {
 			return "", err
@@ -440,7 +440,7 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 		// 删除响应成功后确认名称也消失，避免不明确的执行结果释放主控容量。
 		_, err = d.inspect(ctx, w)
 		if isStatus(err, 404) {
-			return "deleted", d.clearRestarted(w.ID)
+			return "deleted", errors.Join(d.clearRestarted(w.ID), d.clearCrash(w.ID))
 		}
 		if err == nil {
 			return "", errors.New("container still exists after deletion")
@@ -450,6 +450,9 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	if isStatus(err, 404) {
 		if w.DesiredState == "stopped" {
 			return "stopped", nil
+		}
+		if protected, protectErr := d.crashProtected(w); protectErr != nil || protected {
+			return "", errors.Join(errCrashProtected, protectErr)
 		}
 		if err = d.resourceReady(ctx); err != nil {
 			return "", err
@@ -461,6 +464,11 @@ func (d *Docker) apply(ctx context.Context, w Workload, current func() error) (s
 	}
 	if err != nil {
 		return "", err
+	}
+	if w.DesiredState == "running" {
+		if err = d.guardCrashes(ctx, w, container, current); err != nil {
+			return "", err
+		}
 	}
 	// 停止不能被资源更新失败挡住，否则到期实例可能继续运行。
 	if w.DesiredState == "stopped" && container.State.Running {

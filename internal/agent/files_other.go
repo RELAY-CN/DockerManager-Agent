@@ -17,7 +17,7 @@ func volumeRoot(string) (*os.File, error) {
 }
 func quotaReady(string, int64) error             { return errors.New("project quotas require Linux") }
 func enforceProject(*os.File, int64, bool) error { return errors.New("project quotas require Linux") }
-func writeVolume(context.Context, *os.File, io.Writer) error {
+func writeVolume(context.Context, *os.File, io.Writer, bool) error {
 	return errors.New("migration archives require Linux")
 }
 func importVolume(context.Context, *os.File, string, int64) (*os.File, error) {

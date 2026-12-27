@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,9 @@ import (
 type fakeEngine struct {
 	exists, running, volume bool
 	starts                  int
+	restarts                int
+	startedAt               string
+	containerID             string
 	stopTimeouts            []string
 	labels, volumeLabels    map[string]string
 }
@@ -33,7 +37,11 @@ func (f *fakeEngine) handler(t *testing.T) http.HandlerFunc {
 				http.Error(rw, "missing", 404)
 				return
 			}
-			json.NewEncoder(rw).Encode(map[string]any{"Id": "container-id", "HostConfig": map[string]int64{"Memory": 128 * 1024 * 1024, "MemorySwap": 128 * 1024 * 1024, "NanoCpus": 500_000_000}, "Config": map[string]any{"Labels": f.labels}, "State": map[string]any{"Running": f.running}, "NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "25000"}}}}})
+			id := f.containerID
+			if id == "" {
+				id = "container-id"
+			}
+			json.NewEncoder(rw).Encode(map[string]any{"Id": id, "RestartCount": f.restarts, "HostConfig": map[string]int64{"Memory": 128 * 1024 * 1024, "MemorySwap": 128 * 1024 * 1024, "NanoCpus": 500_000_000}, "Config": map[string]any{"Labels": f.labels}, "State": map[string]any{"Running": f.running, "StartedAt": f.startedAt}, "NetworkSettings": map[string]any{"Ports": map[string]any{"25565/udp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "25000"}}}}})
 		case path == "/images/create":
 			fmt.Fprintln(rw, `{"status":"done"}`)
 		case r.Method == "GET" && strings.HasPrefix(path, "/volumes/"):
@@ -200,9 +208,127 @@ func TestGracefulStopExtendsResponseHeaderTimeoutWithoutMutatingClient(t *testin
 	}
 }
 
-type mutationRoundTripper func(*http.Request) (*http.Response, error)
+func TestCrashProtectionPersistsAndResetsByRevision(t *testing.T) {
+	w := workloadFixture()
+	engine := &fakeEngine{exists: true, running: true, labels: labelsFor(w)}
+	server := httptest.NewServer(engine.handler(t))
+	defer server.Close()
+	dir := t.TempDir()
+	d := &Docker{client: server.Client(), base: server.URL, stateDir: dir}
+	if _, err := d.Apply(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
 
-func (fn mutationRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// 复核主控修订失败时保留保护记录，待确认意图后才能执行停机。
+	engine.restarts = crashRestartLimit
+	engine.startedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	unavailable := errors.New("workload revision unavailable")
+	_, err := d.apply(t.Context(), w, func() error { return unavailable })
+	if !errors.Is(err, unavailable) || !errors.Is(err, errCrashProtected) || !engine.running || len(engine.stopTimeouts) != 0 {
+		t.Fatalf("unconfirmed intent: running=%t stops=%v err=%v", engine.running, engine.stopTimeouts, err)
+	}
+	d = &Docker{client: server.Client(), base: server.URL, stateDir: dir}
+	engine.restarts = 0
+	if state, err := d.Apply(t.Context(), w); !errors.Is(err, errCrashProtected) || state != "" {
+		t.Fatalf("expected protected revision, got %q %v", state, err)
+	}
+	if engine.starts != 0 || engine.running || len(engine.stopTimeouts) != 1 {
+		t.Fatal("protected workload was not stopped safely", engine.starts, engine.running, engine.stopTimeouts)
+	}
+
+	// 同一保护修订在 Agent 重启后仍拒绝启动；新修订会从当前容器计数重新建立基线。
+	d = &Docker{client: server.Client(), base: server.URL, stateDir: dir}
+	if state, err := d.Apply(t.Context(), w); !errors.Is(err, errCrashProtected) || state != "" {
+		t.Fatalf("restart lost protection, got %q %v", state, err)
+	}
+	w.Revision++
+	engine.containerID = "replacement-container"
+	engine.running = true
+	if state, err := d.Apply(t.Context(), w); err != nil || state != "running" {
+		t.Fatalf("new revision should be allowed, got %q %v", state, err)
+	}
+	if !engine.running || len(engine.stopTimeouts) != 1 {
+		t.Fatalf("new revision should bypass old protection, got running=%t stops=%v", engine.running, engine.stopTimeouts)
+	}
+	next, err := d.readCrash(w.ID)
+	if err != nil || next == nil || next.Revision != w.Revision || next.Protected || next.Restarts != 0 {
+		t.Fatalf("new revision did not reset crash baseline: %+v %v", next, err)
+	}
+}
+
+func TestCrashProtectionStopsOnceAfterObservedRestarts(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost-stop-response=%t", lost), func(t *testing.T) {
+			w := workloadFixture()
+			engine := &fakeEngine{exists: true, running: true, labels: labelsFor(w)}
+			d := &Docker{stateDir: t.TempDir()}
+			handler := engine.handler(t)
+			stopApplied := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/stop") {
+					record, err := d.readCrash(w.ID)
+					if err != nil || record == nil || !record.Protected {
+						t.Errorf("stop preceded durable protection: %+v %v", record, err)
+					}
+					if lost {
+						handler(httptest.NewRecorder(), r)
+						close(stopApplied)
+						panic(http.ErrAbortHandler)
+					}
+				}
+				handler(rw, r)
+			}))
+			defer server.Close()
+			d.client, d.base = server.Client(), server.URL
+			for restart := 0; restart < crashRestartLimit; restart++ {
+				engine.restarts = restart
+				engine.startedAt = time.Now().UTC().Format(time.RFC3339Nano)
+				if state, err := d.Apply(t.Context(), w); err != nil || state != "running" {
+					t.Fatalf("restart %d: expected running, got %q %v", restart, state, err)
+				}
+			}
+			engine.restarts = crashRestartLimit
+			engine.startedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			if state, err := d.Apply(t.Context(), w); state != "" || !errors.Is(err, errCrashProtected) {
+				t.Fatalf("threshold did not protect workload: %q %v", state, err)
+			}
+			if lost {
+				<-stopApplied
+			}
+			if engine.running || engine.starts != 0 || strings.Join(engine.stopTimeouts, ",") != "120" {
+				t.Fatalf("expected one graceful stop: running=%t starts=%d stops=%v", engine.running, engine.starts, engine.stopTimeouts)
+			}
+
+			// 丢失停机响应后，以实际停止状态续接；容器消失也不能重建保护中的修订。
+			d = &Docker{client: server.Client(), base: server.URL, stateDir: d.stateDir}
+			if _, err := d.Apply(t.Context(), w); !errors.Is(err, errCrashProtected) {
+				t.Fatalf("Agent restart lost protection: %v", err)
+			}
+			if _, err := os.Stat(d.marker(w.ID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("confirmed stop retained mutation marker: %v", err)
+			}
+			engine.exists = false
+			if _, err := d.Apply(t.Context(), w); !errors.Is(err, errCrashProtected) {
+				t.Fatalf("missing container bypassed protection: %v", err)
+			}
+			if engine.exists || engine.starts != 0 || len(engine.stopTimeouts) != 1 {
+				t.Fatal("protected revision repeated a Docker mutation")
+			}
+			w.Revision++
+			w.DesiredState = "deleted"
+			if state, err := d.Apply(t.Context(), w); err != nil || state != "deleted" {
+				t.Fatalf("protected workload could not be deleted: %q %v", state, err)
+			}
+			if _, err := os.Stat(d.crashRecordPath(w.ID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("confirmed deletion retained protection: %v", err)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
@@ -215,7 +341,7 @@ func TestMutationKeepsBoundedDeadlineAfterIntentCancellation(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			called := false
-			client := &http.Client{Transport: mutationRoundTripper(func(req *http.Request) (*http.Response, error) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				called = true
 				cancel() // Docker 已收到变更后，意图取消不能缩短等待回执的期限。
 				if err := req.Context().Err(); err != nil {

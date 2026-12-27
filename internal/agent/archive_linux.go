@@ -29,7 +29,7 @@ func volumeRoot(name string) (*os.File, error) {
 }
 
 // 导出和保留卷核验共用同一字节序列，只包含普通文件和目录。
-func writeVolume(ctx context.Context, root *os.File, output io.Writer) error {
+func writeVolume(ctx context.Context, root *os.File, output io.Writer, resume bool) error {
 	writer := tar.NewWriter(output)
 	count := 0
 	var walk func(*os.File, string) error
@@ -46,6 +46,9 @@ func writeVolume(ctx context.Context, root *os.File, output io.Writer) error {
 			return err
 		}
 		stat := info.Sys().(*syscall.Stat_t)
+		if resume && info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+			return errors.New("unexpected special mode in restore staging")
+		}
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return err
@@ -70,8 +73,8 @@ func writeVolume(ctx context.Context, root *os.File, output io.Writer) error {
 			}
 			sortArchiveEntries(entries)
 			for _, entry := range entries {
-				// 未完成上传不属于已提交的游戏数据，也不能阻塞整卷迁移。
-				if strings.HasPrefix(entry.Name(), ".dm-upload-") {
+				// 普通卷忽略未完成上传，解包得到的暂存树不应有任何额外条目。
+				if !resume && strings.HasPrefix(entry.Name(), ".dm-upload-") {
 					continue
 				}
 				if _, err = filePath(entry.Name()); err != nil {
@@ -87,6 +90,9 @@ func writeVolume(ctx context.Context, root *os.File, output io.Writer) error {
 					return err
 				}
 			}
+			if resume {
+				return file.Sync()
+			}
 			return nil
 		}
 		if _, err = io.CopyN(writer, file, info.Size()); err != nil {
@@ -99,6 +105,10 @@ func writeVolume(ctx context.Context, root *os.File, output io.Writer) error {
 		afterStat := after.Sys().(*syscall.Stat_t)
 		if after.Size() != info.Size() || afterStat.Mtim != stat.Mtim || afterStat.Ctim != stat.Ctim {
 			return errors.New("source changed during export")
+		}
+		// 中断可能早于解包落盘；复用时按文件、子目录、父目录的顺序补齐同步。
+		if resume {
+			return file.Sync()
 		}
 		return nil
 	}

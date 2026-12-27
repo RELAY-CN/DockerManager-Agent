@@ -42,7 +42,7 @@ func exportVolume(ctx context.Context, rootPath, destination string) error {
 		return err
 	}
 	var size archiveCounter
-	err = writeVolume(ctx, root, io.MultiWriter(&size, output))
+	err = writeVolume(ctx, root, io.MultiWriter(&size, output), false)
 	if err == nil {
 		err = output.Sync()
 	}

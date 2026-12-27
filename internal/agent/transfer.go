@@ -11,12 +11,16 @@ import (
 )
 
 func volumeDigest(ctx context.Context, root *os.File) (int64, string, error) {
+	return digestVolumeTree(ctx, root, false)
+}
+
+func digestVolumeTree(ctx context.Context, root *os.File, resume bool) (int64, string, error) {
 	if _, err := root.Seek(0, io.SeekStart); err != nil {
 		return 0, "", err
 	}
 	var size archiveCounter
 	hash := sha256.New()
-	if err := writeVolume(ctx, root, io.MultiWriter(&size, hash)); err != nil {
+	if err := writeVolume(ctx, root, io.MultiWriter(&size, hash), resume); err != nil {
 		return 0, "", err
 	}
 	return int64(size), hex.EncodeToString(hash.Sum(nil)), nil
